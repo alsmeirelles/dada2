@@ -19,25 +19,13 @@ services are reachable outside your machine. Never commit `.env`.
 ## Start the service
 
 ```bash
-make sync-dev
-make infra-up
-make migrate
-make bootstrap-admin
+make dev
 ```
 
-Then run the API and consensus processes in separate terminals:
-
-```bash
-make run                              # terminal 1: the API
-make consensus                        # terminal 2: relay and both worker queues
-```
-
-A freshly migrated database contains no users and exposes no route that can
-create one. `make bootstrap-admin` creates the initial administrator; see
-[Administrator bootstrap](#administrator-bootstrap) below.
-
-Consensus projects also need the outbox relay and the resolver workers; see
-[Consensus engine](#consensus-engine-phase-6).
+`make dev` installs dependencies, brings up PostgreSQL and Redis, applies
+migrations, and creates the initial administrator. It then runs the API,
+outbox relay, and workers together. Press `Ctrl-C` to stop the foreground
+services and use `make infra-down` to stop PostgreSQL and Redis.
 
 The default install deliberately excludes CUDA and model packages. When the
 concrete learning implementation is developed later, install its isolated
@@ -268,8 +256,9 @@ the session:
 | --- | --- | --- |
 | `POST` | `/api/v1/projects/{project_id}/uploads` | Create a session from a manifest |
 | `PUT` | `/api/v1/uploads/{upload_id}/files/{client_file_id}` | Send one verified chunk |
-| `POST` | `/api/v1/uploads/{upload_id}/complete` | Verify, inspect, and promote |
+| `POST` | `/api/v1/uploads/{upload_id}/complete` | Queue verification and return HTTP 202 |
 | `GET` | `/api/v1/uploads/{upload_id}` | Status and per-file progress |
+| `GET` | `/api/v1/uploads/{upload_id}/progress` | Verification counts and final status |
 | `DELETE` | `/api/v1/uploads/{upload_id}` | Cancel and purge parts |
 | `GET` | `/api/v1/projects/{project_id}/media` | Paginated media inventory |
 
@@ -278,10 +267,13 @@ Each manifest entry is classified as `upload_required`, `already_present`, or
 `X-Chunk-SHA256`; the response acknowledges the next expected offset in both the
 `Upload-Offset` header and its body, so an interrupted upload resumes mid-file.
 
-Accepted offsets live in PostgreSQL rather than process memory, so an upload
-survives an API restart. Completion verifies each file's declared digest against
-the assembled bytes, reads the original pixel dimensions with Pillow, and
-promotes the file. Completion is idempotent.
+Accepted offsets and verification checkpoints live in PostgreSQL. Run
+`make worker-ingestion` alongside the API with access to the same storage.
+Completion requests are idempotent. The worker verifies the original bytes,
+reads image dimensions, and creates lossless WebP renditions for HEIC/HEIF.
+It processes files in parallel and registers the verified inventory in one
+transaction. The progress endpoint reports completed checks and any
+verification error.
 
 Deduplication is scoped to the project: identical content uploaded twice is
 stored once and referenced by two `media` rows, while two projects holding the

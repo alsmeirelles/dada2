@@ -103,7 +103,9 @@ def media_path(storage_key: str) -> Path:
     return _resolve_within(get_settings().media_root, storage_key)
 
 
-def write_media(storage_key: str, writer: Callable[[Path], None]) -> None:
+def write_media(
+    storage_key: str, writer: Callable[[Path], None], *, replace: bool = False
+) -> None:
     """Create a media file atomically unless it already exists.
 
     The writer fills a temporary file in the destination folder, which is
@@ -112,9 +114,10 @@ def write_media(storage_key: str, writer: Callable[[Path], None]) -> None:
     Args:
         storage_key: Destination key.
         writer: Callable writing the complete file at the path it receives.
+        replace: Atomically replace an existing destination when true.
     """
     target = media_path(storage_key)
-    if target.exists():
+    if target.exists() and not replace:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
@@ -180,19 +183,26 @@ def open_part(session_id: str, item_id: str) -> Iterator[BinaryIO]:
 
 
 def promote_part(session_id: str, item_id: str, storage_key: str) -> None:
-    """Move a verified upload part into its permanent media location.
+    """Publish a verified part atomically and retain it until the job commits.
 
-    ``shutil.move`` is used rather than a rename because the parts root and the
-    media root are separately configured and may be different filesystems.
+    Hard links avoid copying on the same filesystem. The part is immutable
+    once verification starts, and copying also supports separate volumes.
 
     Args:
         session_id: Upload session owning the item.
         item_id: Server-generated upload item identifier.
         storage_key: Destination key from :func:`media_storage_key`.
     """
-    target = _resolve_within(get_settings().media_root, storage_key)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(part_path(session_id, item_id)), str(target))
+    source = part_path(session_id, item_id)
+
+    def publish(target: Path) -> None:
+        try:
+            os.link(source, target)
+        except OSError:
+            shutil.copyfile(source, target)
+
+    # An older interrupted cross-volume move may have left a partial target.
+    write_media(storage_key, publish, replace=True)
 
 
 def iter_media(storage_key: str, chunk_bytes: int = 1024 * 1024) -> Iterator[bytes]:

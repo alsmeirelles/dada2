@@ -13,7 +13,7 @@ UV_CACHE_DIR ?= .uv-cache
 CELERY_POOL ?= prefork
 DADA_CONSENSUS_STANDARD_MEMORY_BYTES ?= 1073741824
 DADA_CONSENSUS_MASK_MEMORY_BYTES ?= 4294967296
-export UV_CACHE_DIR
+export UV_CACHE_DIR DADA_ENVIRONMENT
 
 .DEFAULT_GOAL := help
 
@@ -28,7 +28,9 @@ help:
 	  'migrate          Upgrade the database explicitly to the migration head.' \
 	  'migration-check  Fail if ORM metadata differs from migration head.' \
 	  'bootstrap-admin  Create the initial administrator. Safe to rerun.' \
+	  'dev              Set up and run the complete local API stack.' \
 	  'run              Run the API; does not migrate or seed the database.' \
+	  'worker-ingestion Verify and register queued image uploads.' \
 	  'consensus        Run the consensus relay and both worker queues together.' \
 	  'relay            Run the consensus outbox relay.' \
 	  'worker-standard  Run the classification and detection consensus worker.' \
@@ -76,9 +78,12 @@ bootstrap-admin:
 
 .PHONY: run
 run:
-	uv run uvicorn dada_api.main:app --host '$(DADA_API_HOST)' --port '$(DADA_API_PORT)' --reload
+	uv run uvicorn dada_api.main:app --host '$(DADA_API_HOST)' --port '$(DADA_API_PORT)' --reload --reload-dir dada_api
 
-.PHONY: relay worker-standard worker-mask worker-learning worker-assistance
+.PHONY: relay worker-standard worker-mask worker-learning worker-assistance worker-ingestion
+worker-ingestion:
+	uv run dada-api ingestion-worker
+
 relay:
 	uv run dada-api consensus-relay
 
@@ -94,19 +99,37 @@ worker-learning:
 worker-assistance:
 	uv run celery -A dada_api.workers.celery_app worker -Q assistance -n 'assistance@%h' --pool '$(CELERY_POOL)' -c 1
 
-.PHONY: consensus
-consensus:
-	@pids=(); \
+# Give each service its own process group so shutdown reaches worker children.
+define supervise
+	@set -m; \
+	pids=(); \
 	cleanup() { \
 		trap - EXIT INT TERM; \
-		kill "$${pids[@]}" 2>/dev/null || true; \
+		for pid in "$${pids[@]}"; do kill -TERM -- "-$$pid" 2>/dev/null || true; done; \
 		wait "$${pids[@]}" 2>/dev/null || true; \
 	}; \
-	trap cleanup EXIT INT TERM; \
-	( exec uv run dada-api consensus-relay ) & pids+=($$!); \
-	( exec uv run celery -A dada_api.workers.celery_app worker -Q consensus.standard -n 'standard@%h' --pool '$(CELERY_POOL)' -c 4 --max-memory-per-child $$(( $(DADA_CONSENSUS_STANDARD_MEMORY_BYTES) / 1024 )) ) & pids+=($$!); \
-	( exec uv run celery -A dada_api.workers.celery_app worker -Q consensus.mask -n 'mask@%h' --pool '$(CELERY_POOL)' -c 1 --max-memory-per-child $$(( $(DADA_CONSENSUS_MASK_MEMORY_BYTES) / 1024 )) ) & pids+=($$!); \
-	wait -n "$${pids[@]}"
+	trap cleanup EXIT; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	$(foreach target,$(1),$(MAKE) $(target) & pids+=($$!);) \
+	status=0; wait -n "$${pids[@]}" || status=$$?; \
+	printf '%s\n' 'A service exited. Stopping the remaining services.' >&2; \
+	exit "$$(( status == 0 ? 1 : status ))"
+endef
+
+.PHONY: dev consensus
+dev:
+	@if [[ "$$DADA_ENVIRONMENT" != development ]]; then \
+		printf '%s\n' 'The dev target requires DADA_ENVIRONMENT=development.' >&2; \
+		exit 1; \
+	fi
+	$(MAKE) sync-dev
+	$(MAKE) infra-up
+	$(MAKE) migrate
+	$(call supervise,run relay worker-standard worker-mask worker-learning worker-assistance worker-ingestion)
+
+consensus:
+	$(call supervise,relay worker-standard worker-mask)
 
 .PHONY: openapi
 openapi:

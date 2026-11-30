@@ -1,5 +1,6 @@
 """Project creation, listing, versioned update, activation checks, and deletion."""
 
+import asyncio
 import logging
 from datetime import datetime
 
@@ -11,9 +12,10 @@ from dada_api.core.errors import ApiError
 from dada_api.models.annotation_policy import AnnotationMode, AnnotationPolicyDefault
 from dada_api.models.label_import import AnnotationImport, ImportStatus
 from dada_api.models.project import DatasetLayout, Project, ProjectMember, ProjectRole
+from dada_api.models.upload import UploadSession
 from dada_api.models.user import User
 from dada_api.schemas.project import LEARNING_FIELDS, ProjectCreate, ProjectUpdate
-from dada_api.services import audit, datasets, learning_settings, storage
+from dada_api.services import audit, datasets, ingestion, learning_settings, storage
 
 logger = logging.getLogger(__name__)
 
@@ -303,10 +305,19 @@ async def delete_project(session: AsyncSession, project: Project) -> None:
         project: Authorized project.
     """
     project_id = project.id
+    await session.get(Project, project_id, with_for_update=True)
+    await ingestion.lock_project_storage(session, project_id)
+    upload_ids = list(
+        await session.scalars(
+            select(UploadSession.id).where(UploadSession.project_id == project_id)
+        )
+    )
     await session.delete(project)
     await session.commit()
 
     try:
-        storage.delete_project_media(project_id)
+        await asyncio.to_thread(storage.delete_project_media, project_id)
     except OSError:
         logger.error("Failed to purge stored media for project %s", project_id)
+    for upload_id in upload_ids:
+        await asyncio.to_thread(ingestion.purge_parts, upload_id)

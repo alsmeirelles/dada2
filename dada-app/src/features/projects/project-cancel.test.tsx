@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -26,11 +26,11 @@ function payload(url: string) {
   return project
 }
 
-function renderAt(path: string, page: ReactNode) {
+function renderAt(path: string, page: ReactNode, responseFor: (url: string) => unknown = payload) {
   const fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => Promise.resolve(
     init?.method === 'DELETE'
       ? new Response(null, { status: 204 })
-      : new Response(JSON.stringify(payload(url)), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      : new Response(JSON.stringify(responseFor(url)), { status: 200, headers: { 'Content-Type': 'application/json' } }),
   ))
   vi.stubGlobal('fetch', fetch)
   vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
@@ -56,6 +56,25 @@ beforeEach(() => sessionStorage.clear())
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+})
+
+it('resumes a completed background upload without asking for the folder again', async () => {
+  saveSetup({ projectId: 'project-1', stage: 'policy', uploadId: 'upload-1' })
+  const fetch = renderAt('/projects/project-1/setup', <DraftProjectSetupPage />, (url) => {
+    if (url.endsWith('/uploads/upload-1/progress')) return { status: 'completed', verified_files: 1, total_files: 1, error: null }
+    if (url.endsWith('/uploads/upload-1')) {
+      return {
+        id: 'upload-1', status: 'completed',
+        items: [{ client_file_id: 'f1', disposition: 'upload_required', received_bytes: 100, size_bytes: 100 }],
+      }
+    }
+    return payload(url)
+  })
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume upload and prepare' }))
+
+  await waitFor(() => expect(loadSetup()).toMatchObject({ uploadId: 'upload-1', stage: 'prepared' }))
+  expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
 })
 
 describe('cancelling project creation', () => {

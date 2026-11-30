@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from ingestion_support import finish_upload
 from PIL import Image
 from sqlalchemy import delete, select
 
@@ -160,8 +161,8 @@ async def _upload(
             content=data,
         )
         assert chunk.status_code == 200, chunk.text
-    return await client.post(
-        f"/api/v1/uploads/{upload_id}/complete", headers=_auth(token), json={}
+    return await finish_upload(
+        client, f"/api/v1/uploads/{upload_id}/complete", headers=_auth(token)
     )
 
 
@@ -260,7 +261,8 @@ async def test_spoofed_and_broken_heif_uploads_fail_without_media(
         )
 
     for response in (png_as_heic, heic_as_png, truncated):
-        assert response.status_code == 422, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "failed"
         assert response.json()["error"]["code"] == "invalid_image"
     async with async_session_factory() as session:
         assert list(await session.scalars(select(Media))) == []
@@ -282,7 +284,8 @@ async def test_a_conversion_failure_fails_the_upload(
             client, token, project_id, [("a/alpha.heic", "image/heic", heic)]
         )
 
-    assert response.status_code == 422
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
     assert response.json()["error"]["code"] == "image_conversion_failed"
     digest = hashlib.sha256(heic).hexdigest()
     assert not storage.media_path(

@@ -1,5 +1,6 @@
 """Application configuration loaded from dotenv and environment variables."""
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -35,6 +36,9 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"
     log_level: str = "INFO"
+    log_file: Path | None = None
+    log_max_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    log_backup_count: int = Field(default=5, ge=0)
     cors_origins: str = "http://localhost:5173"
     database_url: str | None = None
     postgres_host: str = "localhost"
@@ -51,6 +55,7 @@ class Settings(BaseSettings):
     max_file_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     max_project_files: int = Field(default=100_000, gt=0)
     upload_chunk_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    ingestion_workers: int = Field(default=4, ge=1, le=32)
     upload_session_ttl_hours: int = Field(default=24, gt=0)
     max_import_file_bytes: int = Field(default=50 * 1024 * 1024, gt=0)
     media_root: Path = Path("var/media")
@@ -126,10 +131,19 @@ class Settings(BaseSettings):
             return self.cursor_secret_key.get_secret_value()
         return self.jwt_secret_key.get_secret_value()
 
-    @field_validator("media_root", "upload_parts_root")
+    @field_validator("log_level")
     @classmethod
-    def resolve_storage_root(cls, value: Path) -> Path:
-        """Resolve a storage root, treating a relative path as package-relative.
+    def normalize_log_level(cls, value: str) -> str:
+        """Normalize and validate the Python logging level."""
+        normalized = value.strip().upper()
+        if normalized not in logging.getLevelNamesMapping():
+            raise ValueError("log_level must be a valid Python logging level")
+        return normalized
+
+    @field_validator("media_root", "upload_parts_root", "log_file")
+    @classmethod
+    def resolve_local_path(cls, value: Path | None) -> Path | None:
+        """Resolve local paths relative to the API package root.
 
         GNU Make preserves quotes when it includes a dotenv file, while dotenv
         parsers treat them as syntax. Accept a matching outer quote pair so a
@@ -139,6 +153,8 @@ class Settings(BaseSettings):
         Resolving is unconditional so that the containment check guarding every
         storage path compares two paths in the same canonical form.
         """
+        if value is None:
+            return None
         raw = str(value).strip()
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {'"', "'"}:
             raw = raw[1:-1]

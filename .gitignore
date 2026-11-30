@@ -28,3 +28,4 @@ AGENTS.md
 
 # Locally stored media and temporary upload parts
 dada-api/var/
+dada-api/data/

@@ -184,6 +184,13 @@ async def prepare(session: AsyncSession, actor: User, project: Project) -> Proje
         ApiError: 409 when the project is not a draft, is already prepared, or
             fails a preparation prerequisite.
     """
+    # Serialize the inventory snapshot with background media publication.
+    locked = await session.get(
+        Project, project.id, with_for_update=True, populate_existing=True
+    )
+    if locked is None:
+        raise ApiError(404, "not_found", "The project does not exist.")
+    project = locked
     _require_draft(project)
     if project.dataset_prepared_at is not None:
         raise ApiError(
@@ -275,7 +282,7 @@ async def _prepare_split(
 
 async def reset_prepared(
     session: AsyncSession,
-    actor: User,
+    actor: User | None,
     project: Project,
     reason: str,
 ) -> None:
@@ -318,7 +325,7 @@ async def reset_prepared(
 
 async def reset_if_prepared(
     session: AsyncSession,
-    actor: User,
+    actor: User | None,
     project: Project,
     reason: str,
 ) -> None:

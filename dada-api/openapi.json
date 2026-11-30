@@ -5785,6 +5785,14 @@
             "title": "Received Bytes",
             "type": "integer"
           },
+          "relative_path": {
+            "title": "Relative Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
           "size_bytes": {
             "title": "Size Bytes",
             "type": "integer"
@@ -5792,6 +5800,8 @@
         },
         "required": [
           "client_file_id",
+          "relative_path",
+          "sha256",
           "disposition",
           "size_bytes",
           "received_bytes"
@@ -5846,6 +5856,69 @@
           "sha256"
         ],
         "title": "UploadManifestFile",
+        "type": "object"
+      },
+      "UploadProgressResponse": {
+        "description": "Small, independently pollable snapshot of verification progress.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "uploading",
+              "processing",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "total_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Files"
+          },
+          "verified_files": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified Files"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "verified_files",
+          "total_files"
+        ],
+        "title": "UploadProgressResponse",
         "type": "object"
       },
       "UploadSessionCreate": {
@@ -12413,7 +12486,7 @@
     },
     "/api/v1/uploads/{upload_id}/complete": {
       "post": {
-        "description": "Verify every uploaded file and promote it into the project's media.\n\nArgs:\n    upload: Session resolved and authorized by the dependency.\n    user: Authenticated user recorded as the actor of any dataset reset.\n    session: Active database session.\n\nReturns:\n    The session in its final state.",
+        "description": "Queue verification and return the current upload status.",
         "operationId": "complete_upload_session_api_v1_uploads__upload_id__complete_post",
         "parameters": [
           {
@@ -12427,11 +12500,11 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UploadSessionResponse"
+                  "$ref": "#/components/schemas/UploadProgressResponse"
                 }
               }
             },
@@ -12591,6 +12664,84 @@
           }
         ],
         "summary": "Upload Chunk",
+        "tags": [
+          "uploads"
+        ]
+      }
+    },
+    "/api/v1/uploads/{upload_id}/progress": {
+      "get": {
+        "description": "Return status and verification counts without loading the manifest.",
+        "operationId": "read_upload_progress_api_v1_uploads__upload_id__progress_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "upload_id",
+            "required": true,
+            "schema": {
+              "title": "Upload Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadProgressResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or version conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Semantic or schema validation failure"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Temporarily unavailable"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read Upload Progress",
         "tags": [
           "uploads"
         ]
