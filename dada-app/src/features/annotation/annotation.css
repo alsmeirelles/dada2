@@ -1,4 +1,4 @@
-.annotation-workspace { --header-height: 58px; width: 100vw; height: 100vh; overflow: hidden; display: grid; grid-template: var(--header-height) 1fr / 236px 1fr 270px; color: #e5e7eb; background: #171a21; }
+.annotation-workspace { --header-height: 58px; width: 100vw; height: 100vh; overflow: hidden; display: grid; grid-template: var(--header-height) minmax(0, 1fr) / 236px 1fr 270px; color: #e5e7eb; background: #171a21; }
 .annotation-workspace--classes-hidden { grid-template-columns: 236px 1fr; }
 .annotation-header { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(160px, 1fr) minmax(180px, 340px) auto auto auto auto; align-items: center; gap: 1rem; padding: 0 .8rem; border-bottom: 1px solid #30343d; background: #20242c; z-index: 5; }
 .annotation-header > a { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 7px; color: #aeb4c0; }
