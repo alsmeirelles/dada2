@@ -100,6 +100,7 @@ DRAFT = {
     "task_type": "detection",
     "initial_training_size": 10,
     "test_set_size": 5,
+    "validation_set_size": 2,
     "iteration_batch_size": 5,
 }
 
@@ -338,6 +339,7 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
     owner = await _create_user("owner")
     ana = await _create_user("ana")
     bruno = await _create_user("bruno")
+    carla = await _create_user("carla")
     outsider = await _create_user("outsider")
     token = await _token("owner")
 
@@ -351,6 +353,11 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
         await client.post(
             members, headers=_auth(token), json={"username": "bruno", "role": "viewer"}
         )
+        await client.post(
+            members,
+            headers=_auth(token),
+            json={"username": "carla", "role": "annotator"},
+        )
 
         current = await client.get(policy_url, headers=_auth(token))
         version = current.json()["version"]
@@ -361,7 +368,9 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
             json={
                 "mode": "consensus",
                 "annotator_ids": [ana.id],
-                "resolver": "two_stage_box_fusion",
+                "required_consensus_annotations": 2,
+                "required_consensus_reviewers": 1,
+                "resolver": "two_stage_detection_consensus",
                 "version": version,
             },
         )
@@ -371,7 +380,9 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
             json={
                 "mode": "consensus",
                 "annotator_ids": [ana.id, outsider.id],
-                "resolver": "two_stage_box_fusion",
+                "required_consensus_annotations": 2,
+                "required_consensus_reviewers": 1,
+                "resolver": "two_stage_detection_consensus",
                 "version": version,
             },
         )
@@ -381,7 +392,9 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
             json={
                 "mode": "consensus",
                 "annotator_ids": [ana.id, bruno.id],
-                "resolver": "two_stage_box_fusion",
+                "required_consensus_annotations": 2,
+                "required_consensus_reviewers": 1,
+                "resolver": "two_stage_detection_consensus",
                 "version": version,
             },
         )
@@ -390,8 +403,10 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
             headers=_auth(token),
             json={
                 "mode": "consensus",
-                "annotator_ids": [owner.id, ana.id],
-                "resolver": "majority_vote",
+                "annotator_ids": [owner.id, ana.id, carla.id],
+                "required_consensus_annotations": 2,
+                "required_consensus_reviewers": 1,
+                "resolver": "statistical_class_consensus",
                 "version": version,
             },
         )
@@ -399,7 +414,7 @@ async def test_consensus_policy_requires_a_valid_group(database: None) -> None:
     assert current.status_code == 200
     assert current.json()["mode"] == "single"
     assert too_small.status_code == 422
-    assert too_small.json()["error"]["code"] == "invalid_consensus_group"
+    assert too_small.json()["error"]["code"] == "invalid_consensus_counts"
     assert non_member.status_code == 422
     assert non_member.json()["error"]["details"]["not_members"] == [outsider.id]
     assert viewer_member.status_code == 422
@@ -413,6 +428,7 @@ async def test_consensus_policy_saves_and_rejects_a_stale_version(
 ) -> None:
     owner = await _create_user("owner")
     ana = await _create_user("ana")
+    carla = await _create_user("carla")
     token = await _token("owner")
 
     async with _client() as client:
@@ -422,24 +438,62 @@ async def test_consensus_policy_saves_and_rejects_a_stale_version(
         await client.post(
             members, headers=_auth(token), json={"username": "ana", "role": "annotator"}
         )
+        await client.post(
+            members,
+            headers=_auth(token),
+            json={"username": "carla", "role": "annotator"},
+        )
         body = {
             "mode": "consensus",
-            "annotator_ids": [owner.id, ana.id],
-            "resolver": "two_stage_box_fusion",
-            "review_thresholds": {"agreement": 0.75},
+            "annotator_ids": [owner.id, ana.id, carla.id],
+            "required_consensus_annotations": 2,
+            "required_consensus_reviewers": 1,
+            "resolver": "two_stage_detection_consensus",
+            "review_thresholds": {
+                "minimum_support": {"numerator": 3, "denominator": 4}
+            },
             "version": 1,
         }
         saved = await client.put(policy_url, headers=_auth(token), json=body)
         stale = await client.put(policy_url, headers=_auth(token), json=body)
         read_back = await client.get(policy_url, headers=_auth(token))
+        unknown_setting = await client.put(
+            policy_url,
+            headers=_auth(token),
+            json={**body, "review_thresholds": {"agreement": 0.75}, "version": 2},
+        )
+        weak_support = await client.put(
+            policy_url,
+            headers=_auth(token),
+            json={
+                **body,
+                "review_thresholds": {
+                    "minimum_support": {"numerator": 1, "denominator": 2}
+                },
+                "version": 2,
+            },
+        )
 
     assert saved.status_code == 200
     assert saved.json()["mode"] == "consensus"
-    assert saved.json()["annotator_ids"] == [owner.id, ana.id]
+    assert saved.json()["annotator_ids"] == [owner.id, ana.id, carla.id]
+    assert saved.json()["required_consensus_annotations"] == 2
+    assert saved.json()["required_consensus_reviewers"] == 1
     assert saved.json()["version"] == 2
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "version_conflict"
-    assert read_back.json()["review_thresholds"] == {"agreement": 0.75}
+    assert read_back.json()["resolver_version"] == "1.0.0"
+    assert read_back.json()["review_thresholds"] == {
+        "minimum_support": {"numerator": 3, "denominator": 4},
+        "minimum_median_iou": 0.5,
+    }
+    assert read_back.json()["parameters"]["box_refinement"] == {
+        "strategy": "coordinate_median"
+    }
+    assert unknown_setting.status_code == 422
+    assert unknown_setting.json()["error"]["code"] == "invalid_resolver_configuration"
+    assert weak_support.status_code == 422
+    assert weak_support.json()["error"]["code"] == "invalid_resolver_configuration"
 
     async with async_session_factory() as session:
         entry = await session.scalar(
@@ -447,7 +501,7 @@ async def test_consensus_policy_saves_and_rejects_a_stale_version(
         )
     assert entry is not None
     assert entry.before["mode"] == "single"
-    assert entry.after["annotator_ids"] == [owner.id, ana.id]
+    assert entry.after["annotator_ids"] == [owner.id, ana.id, carla.id]
 
 
 async def test_single_mode_refuses_a_resolver(database: None) -> None:
@@ -459,7 +513,11 @@ async def test_single_mode_refuses_a_resolver(database: None) -> None:
         response = await client.put(
             f"/api/v1/projects/{project['id']}/annotation-policy",
             headers=_auth(token),
-            json={"mode": "single", "resolver": "majority_vote", "version": 1},
+            json={
+                "mode": "single",
+                "resolver": "statistical_class_consensus",
+                "version": 1,
+            },
         )
 
     assert response.status_code == 422
@@ -489,7 +547,10 @@ async def test_activation_reports_missing_prerequisites(database: None) -> None:
     assert "classes" in empty.json()["error"]["details"]["missing"]
     assert "media" in empty.json()["error"]["details"]["missing"]
     assert with_classes.status_code == 409
-    assert with_classes.json()["error"]["details"]["missing"] == ["media"]
+    assert with_classes.json()["error"]["details"]["missing"] == [
+        "media",
+        "dataset_layout",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -543,3 +604,53 @@ async def test_administrator_manages_a_project_without_membership(
 
     assert response.status_code == 201
     assert listed.json()["items"][0]["owner_id"] == project["owner_id"]
+
+
+async def test_policy_history_lists_changes_for_managers_only(database: None) -> None:
+    owner = await _create_user("owner")
+    ana = await _create_user("ana")
+    carla = await _create_user("carla")
+    token = await _token("owner")
+
+    async with _client() as client:
+        project = await _create_project(client, token)
+        members = f"/api/v1/projects/{project['id']}/members"
+        for username in ("ana", "carla"):
+            await client.post(
+                members,
+                headers=_auth(token),
+                json={"username": username, "role": "annotator"},
+            )
+        await client.put(
+            f"/api/v1/projects/{project['id']}/annotation-policy",
+            headers=_auth(token),
+            json={
+                "mode": "consensus",
+                "annotator_ids": [owner.id, ana.id, carla.id],
+                "required_consensus_annotations": 2,
+                "required_consensus_reviewers": 1,
+                "resolver": "two_stage_detection_consensus",
+                "version": 1,
+            },
+        )
+        history = await client.get(
+            f"/api/v1/projects/{project['id']}/annotation-policy/history",
+            headers=_auth(token),
+        )
+        hidden = await client.get(
+            f"/api/v1/projects/{project['id']}/annotation-policy/history",
+            headers=_auth(await _token("ana")),
+        )
+
+    assert history.status_code == 200, history.text
+    [change] = history.json()["items"]
+    assert change["version"] == 2
+    assert change["actor_name"] == "Owner"
+    assert change["resolver"] == "two_stage_detection_consensus"
+    assert change["resolver_version"] == "1.0.0"
+    assert change["changed_fields"]["mode"] == {
+        "before": "single",
+        "after": "consensus",
+    }
+    assert "version" not in change["changed_fields"]
+    assert hidden.status_code == 403

@@ -1,8 +1,8 @@
 import { apiRequest } from '../../api/client'
 import { config } from '../../config/env'
-import type { LocalImage } from './ingest'
+import { prepareDataset } from './dataset-api'
+import { sha256Hex, type LocalImage } from './ingest'
 import {
-  clearSetup,
   confirmProjectCreated,
   loadSetup,
   pendingProjectCreateKey,
@@ -12,12 +12,14 @@ import {
   type SetupStage,
 } from './setup-recovery'
 import type {
+  AcquisitionStrategy,
   AnnotationPolicy,
   Page,
   Project,
   ProjectClass,
   ProjectClassInput,
   ProjectDraft,
+  SplitSizeUnit,
 } from './types'
 
 type UploadDisposition = 'upload_required' | 'already_present' | 'rejected'
@@ -53,7 +55,7 @@ export function getProject(projectId: string, token: string) {
   return apiRequest<Project>(`/api/v1/projects/${projectId}`, { token })
 }
 
-export function updateProject(projectId: string, body: { name?: string; description?: string | null; version: number }, token: string) {
+export function updateProject(projectId: string, body: { name?: string; description?: string | null; acquisition_strategy?: AcquisitionStrategy; version: number }, token: string) {
   return apiRequest<Project>(`/api/v1/projects/${projectId}`, { method: 'PATCH', token, headers: idempotencyHeaders(), body })
 }
 
@@ -144,9 +146,12 @@ export function buildPolicyBody(
     return {
       mode: 'single',
       annotator_ids: [],
+      required_consensus_annotations: null,
+      required_consensus_reviewers: null,
       resolver: null,
       parameters: {},
       review_thresholds: {},
+      require_independent_adjudicator: false,
       version,
     }
   }
@@ -156,13 +161,85 @@ export function buildPolicyBody(
       members,
       draft.annotationPolicy.annotatorUsernames,
     ),
+    required_consensus_annotations: draft.annotationPolicy.requiredAnnotations,
+    required_consensus_reviewers: draft.annotationPolicy.requiredReviewers,
     resolver: draft.annotationPolicy.resolver,
-    parameters: {},
-    review_thresholds: { agreement: draft.annotationPolicy.reviewThreshold },
+    parameters: draft.annotationPolicy.configuration.parameters,
+    review_thresholds: draft.annotationPolicy.configuration.review_thresholds,
+    require_independent_adjudicator: draft.annotationPolicy.requireIndependentAdjudicator,
     version,
   }
 }
 
+export function splitSizeBody(
+  prefix: 'test' | 'validation',
+  value: number,
+  unit: SplitSizeUnit,
+) {
+  return unit === 'percentage'
+    ? { [`${prefix}_set_size`]: null, [`${prefix}_set_percentage`]: value }
+    : { [`${prefix}_set_size`]: value, [`${prefix}_set_percentage`]: null }
+}
+
+export function resolveDraftSplitSize(
+  totalMedia: number,
+  value: number,
+  unit: SplitSizeUnit,
+) {
+  return unit === 'percentage' ? Math.ceil(totalMedia * value / 100) : value
+}
+
+/** The first training batch size the API will use for a split project. */
+export function resolvedFirstTrainingSize(draft: ProjectDraft) {
+  return draft.initialTrainingSize ?? draft.iterationBatchSize
+}
+
+/**
+ * The smallest dataset that holds the validation, test, and first training
+ * sets, or null when the held-out percentages leave no room for training.
+ *
+ * A held-out set sized as a percentage grows with the dataset, so the count
+ * needed for the current selection is not a target the user can reach by
+ * adding exactly that many images (I6-01).
+ */
+export function minimumDatasetSize(draft: ProjectDraft) {
+  const heldOutPercentage = (draft.validationSetUnit === 'percentage' ? draft.validationSetSize : 0) +
+    (draft.testSetUnit === 'percentage' ? draft.testSetSize : 0)
+  if (heldOutPercentage >= 100) return null
+  const needed = (total: number) => resolveDraftSplitSize(total, draft.validationSetSize, draft.validationSetUnit) +
+    resolveDraftSplitSize(total, draft.testSetSize, draft.testSetUnit) +
+    resolvedFirstTrainingSize(draft)
+  let total = 1
+  while (needed(total) > total) total = needed(total)
+  return total
+}
+
+export function buildProjectCreateBody(draft: ProjectDraft) {
+  const basics = {
+    name: draft.name.trim(),
+    description: draft.description.trim() || null,
+    task_type: draft.taskType,
+    acquisition_strategy: draft.acquisitionStrategy,
+    dataset_layout: draft.datasetLayout,
+  }
+  if (draft.datasetLayout === 'single_batch') return basics
+  return {
+    ...basics,
+    initial_training_size: draft.initialTrainingSize,
+    ...splitSizeBody('test', draft.testSetSize, draft.testSetUnit),
+    ...splitSizeBody(
+      'validation',
+      draft.validationSetSize,
+      draft.validationSetUnit,
+    ),
+    iteration_batch_size: draft.iterationBatchSize,
+  }
+}
+
+/**
+ * Creates or resumes a draft up to a prepared dataset. Activation is a separate
+ * step, taken after the owner reviews any label import.
+ */
 export async function createProjectWithDataset(
   draft: ProjectDraft,
   images: LocalImage[],
@@ -188,14 +265,7 @@ export async function createProjectWithDataset(
       method: 'POST',
       token,
       headers: { 'Idempotency-Key': pendingProjectCreateKey() },
-      body: {
-        name: draft.name.trim(),
-        description: draft.description.trim() || null,
-        task_type: draft.taskType,
-        initial_training_size: draft.initialTrainingSize,
-        test_set_size: draft.testSetSize,
-        iteration_batch_size: draft.iterationBatchSize,
-      },
+      body: buildProjectCreateBody(draft),
     })
     confirmProjectCreated()
     stage = 'created'
@@ -295,14 +365,13 @@ export async function createProjectWithDataset(
   await waitForUploadProcessing(upload.id, token, (message) => onProgress(96, message))
   complete('uploaded')
 
-  onProgress(98, 'Activating project…')
-  const activated = await apiRequest<Project>(`/api/v1/projects/${project.id}/activate`, {
-    method: 'POST', token, headers: { 'Idempotency-Key': setupKey(loadSetup(), 'activate') }, body: {},
-  })
-  complete('activated')
-  clearSetup()
-  onProgress(100, 'Project ready')
-  return activated
+  onProgress(98, 'Preparing dataset…')
+  if (!(await getProject(project.id, token)).dataset_prepared_at) {
+    await prepareDataset(project.id, token)
+  }
+  complete('prepared')
+  onProgress(100, 'Dataset prepared')
+  return getProject(project.id, token)
 }
 
 async function waitForUploadProcessing(
@@ -335,7 +404,7 @@ async function uploadFile(
   while (offset < image.file.size) {
     const chunk = image.file.slice(offset, Math.min(offset + chunkSize, image.file.size))
     const end = offset + chunk.size
-    const checksum = await sha256(chunk)
+    const checksum = await sha256Hex(chunk)
     const acknowledgement = await apiRequest<UploadChunk>(
       `/api/v1/uploads/${uploadId}/files/${encodeURIComponent(image.clientFileId)}`,
       {
@@ -351,13 +420,6 @@ async function uploadFile(
     offset = acknowledgement.received_bytes
     onProgress(offset / image.file.size)
   }
-}
-
-async function sha256(blob: Blob) {
-  const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('')
 }
 
 function idempotencyHeaders() {

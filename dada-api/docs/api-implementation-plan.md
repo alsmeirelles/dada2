@@ -23,10 +23,13 @@ The baseline for this revision is:
   ordered classes, project membership, activation-prerequisite validation,
   versioned annotation-policy defaults, consensus-group validation, policy and
   membership auditing, and the related authorization actions.
-- API ingestion, iteration, annotation, worker, and real-time behavior remain
-  unimplemented placeholders. No queue or annotation migration has to be
-  preserved, so the new assignment and resolution model should be introduced
-  directly rather than retrofitted onto a single-annotation schema.
+- API Phases 3 and 4 were completed in September 2026. They provide resumable
+  ingestion, fixed train/validation/test splits, reproducible initial batches,
+  assignment generation, user administration, and password management.
+- Assignment queues, annotation documents, consensus workers, learning,
+  iteration execution, and real-time delivery remain for Phases 5–9. No legacy
+  annotation rows need migration, so assignment-scoped annotation should be
+  introduced directly.
 
 The generated API OpenAPI document remains the executable interface. App types
 should ultimately be generated from it; handwritten types may remain only for
@@ -34,18 +37,20 @@ view state that is not part of the wire contract.
 
 ## Product behavior
 
-Every selected image set (initial training, random test, or active-learning
+Every selected image set (initial training, validation, test, or an acquisition
 iteration) receives an immutable annotation-policy snapshot before annotation
-starts. The policy supports two modes:
+starts. Acquisition uses either active-learning ranking or reproducible random
+selection, according to project configuration. The policy supports two modes:
 
 1. `single`: one eligible annotator submits one document for each selected
    image. That submission is promoted to the resolved annotation without a
    statistical consensus run.
-2. `consensus`: every selected image is independently annotated by the
-   configured group. When all required submissions arrive, the API measures
-   disagreement and runs the configured task-specific resolver. A low-quality
-   or ambiguous result enters manual review instead of silently becoming
-   training truth.
+2. `consensus`: every selected image is independently annotated by its frozen
+   per-image initial cohort. When all required submissions arrive, the API
+   measures disagreement and runs the configured task-specific resolver. A
+   low-quality or ambiguous candidate receives scoped review evidence before
+   expert adjudication, rather than silently becoming training truth. The
+   cohort/review contract is defined by [Phase 5.1](phases/phase_5.1.md).
 
 The project stores a versioned default policy. Each selected set stores a copy,
 so later membership, default-policy, threshold, or algorithm changes cannot
@@ -53,28 +58,48 @@ alter in-flight work or its provenance. Owners/managers may change the policy
 only while the set is `preparing`. Re-running a resolver creates a new
 resolution version; it never mutates raw submissions.
 
-For the first release, `consensus` means an explicit group of at least two
-project members authorized to annotate (`owner`, `manager`, or `annotator`)
-and one assignment per group member per image. The required submission count
-therefore equals the snapshotted
-group size. A later extension may support a larger pool with a smaller quorum,
-but it should not be included in the first schema or UI unless there is a
-concrete need.
+For the first release, `consensus` means an explicit eligible pool of project
+members authorized to annotate (`owner`, `manager`, or `annotator`) and a
+frozen, deterministic per-image cohort whose size is
+`required_consensus_annotations`. The pool may be larger than that cohort.
+Phase 5.1 defines selection, review escalation, provenance, and validation.
 
 ## Terminology and state model
 
 - **Selection**: the reproducible set of media chosen randomly or by active
   learning.
-- **Annotation batch**: a selected set plus its policy snapshot and progress.
-  It has purpose `initial_training`, `test`, or `acquisition` and may belong to
-  an iteration.
-- **Assignment**: one annotator's obligation to annotate one batch item.
-- **Lease**: a temporary exclusive edit lock on one assignment, not on the
-  underlying image.
+- **Dataset layout**: `split` for a train/validation/test project or
+  `single_batch` for a static all-images random project. The latter has no
+  acquisition iterations and cannot use active learning.
+- **Annotation batch**: a selected set of images plus its policy snapshot and progress.
+  It has purpose `initial_annotation`, `initial_training`, `validation`,
+  `test`, or `acquisition`; only acquisition batches belong to an iteration.
+- **Annotation batch item**: one complete image in an annotation batch.
+- **Assignment**: one annotator's obligation to annotate one complete image.
+  Annotation assignments are directly available to their assigned annotator;
+  they are not claimed or protected by leases.
+- **Resolution work item**: an image-level consensus case or a candidate
+  object/instance derived from an image's raw submissions during resolution.
+  It is not an annotation batch item.
+- **Resolution lease**: an optional exclusive edit lock on a manual
+  resolution/adjudication work item. Its lifecycle is a Phase 6 decision.
 - **Submission**: the annotator's immutable completed document. Draft versions
   remain scoped to its assignment.
+- **Imported seed document**: an immutable, audited label-import result copied
+  into each assigned annotator's editable draft. It is neither a submission nor
+  a canonical resolution.
+- **Model seed**: an optional, versioned starting annotation generated from a
+  completed Phase 7 model run for media selected into the next annotation
+  batch. It is copied into an annotator's draft during batch preparation and
+  records model-run, model/artifact, media, and generation provenance. It is
+  not a submission, consensus vote, resolution proposal, or canonical
+  resolution; only the annotator's later saved submission may enter consensus.
 - **Resolution**: the immutable canonical annotation derived from one or more
   submissions, including provenance and disagreement diagnostics.
+- **Resolution proposal**: the consensus worker's immutable output for a
+  completed evidence snapshot before, or atomically with, acceptance. It is
+  visible only through authorized review/evidence resources and is never an
+  annotator draft or model seed.
 - **Adjudication**: an authorized human decision that creates a resolution when
   automation requests review or its result is rejected.
 
@@ -95,11 +120,12 @@ preparing -> annotating -> consolidating -> closing -> training -> ready
                  +--------------+--------------+----------+-> failed
 ```
 
-An iteration may close only when every batch item has an accepted resolution,
-not merely when every image has one submission. Training, evaluation, and
-active-learning acquisition consume only accepted resolution versions. Raw
-submissions remain available for audit and quality analytics but never enter a
-training export directly.
+An initial annotation cycle becomes acquisition-ready only when every initial
+image batch item has an accepted resolution, not merely when every assignment
+has submitted. Each later iteration follows the same image annotation then
+resolution sequence. Training, evaluation, and active-learning acquisition
+consume only accepted resolution versions. Raw submissions remain available for
+audit and quality analytics but never enter a training export directly.
 
 ## Consensus behavior by task
 
@@ -107,7 +133,10 @@ Consensus is a versioned API-worker operation, not a browser calculation. The
 overall workflow is the same for every task: normalize immutable submissions,
 run a task-compatible resolver chosen from server capabilities, preserve full
 provenance, and require manual review when configured quality gates fail.
-Task-specific algorithms, inputs, metrics, and test fixtures are defined in:
+The blocking cross-task specification is
+[Consensus Engine Requirements](consensus-engine-requirements.md); it must be
+approved before Phase 6 implementation. Task-specific algorithms, inputs,
+metrics, and test fixtures are defined in:
 
 | Task | Detailed strategy |
 | --- | --- |
@@ -116,15 +145,18 @@ Task-specific algorithms, inputs, metrics, and test fixtures are defined in:
 | Segmentation | [segmentation consensus](consensus/segmentation.md) |
 
 Detection and segmentation always use two stages: (1) class-agnostic object or
-instance identification followed by Cleanlab-backed class/existence
+instance identification followed by native statistical class/existence
 disambiguation, then (2) box or mask refinement only for accepted candidates.
 STAPLE is therefore only a segmentation refinement option after instance/class
 alignment; it is not a universal resolver.
 
-Cleanlab is the first registered adapter family for class resolution. crowd-kit
-is the first registered adapter family for segmentation mask refinement. A
-user chooses only a typed strategy identifier and parameters exposed by
-`GET /api/v1/capabilities` for the project's task and installed package
+DADA-owned implementations provide model-free class resolution through
+`categorical_vote`, `multilabel_binary_vote`, `dirichlet_vote`,
+`reliability_weighted_vote`, and `dawid_skene`. The latter two are conditional
+on a sufficient frozen evidence snapshot. crowd-kit is the first registered
+adapter family for segmentation mask refinement only. A user chooses only a
+typed strategy identifier and parameters exposed by
+`GET /api/v1/capabilities` for the project's task and compatible dependency
 versions. The API never accepts arbitrary package class names or code from a
 client.
 
@@ -151,7 +183,7 @@ FastAPI application
   identity and project authorization
   projects, members, classes, policy defaults
   ingestion and media metadata             -> self-hosted persistent volume
-  selections, batches, assignments, leases -> PostgreSQL
+  selections, image batches, assignments     -> PostgreSQL
   drafts, submissions, resolutions          -> PostgreSQL
   outbox and worker jobs                     -> PostgreSQL -> Celery/Redis
   learning adapter                           -> selection/training workers
@@ -161,8 +193,8 @@ FastAPI application
 
 PostgreSQL is authoritative. Redis/Celery may transport work and events, but
 correctness must survive duplicate, delayed, and lost messages. Selection,
-assignments, leases, submissions, resolution state, job state, idempotency, and
-outbox events remain durable.
+assignments, submissions, resolution state, resolution leases, job state,
+idempotency, and outbox events remain durable.
 
 ## Persistence model and invariants
 
@@ -172,17 +204,18 @@ The remaining migrations should introduce these records:
 | --- | --- | --- |
 | Project setup | projects, project_members, classes, annotation_policy_defaults | one owner; policy versions are optimistic and group members are annotators in the project |
 | Ingestion | upload_sessions, upload_items, chunks, content_objects, media | checksums and dimensions verified before media is usable; no client absolute paths |
-| Learning | dataset_splits, iterations, iteration_selections, model_runs | immutable test split; reproducible selection seed, strategy, input, and model/run IDs |
-| Annotation work | annotation_batches, batch_items, annotation_assignments, leases | unique `(batch_item_id, annotator_id)`; at most one active lease per assignment; policy is immutable after annotation starts |
+| Learning | dataset_splits, iterations, iteration_selections, model_runs | immutable validation/test splits; project-selected active-learning or random acquisition; reproducible seed, strategy, input, and model/run IDs where applicable |
+| Annotation work | annotation_batches, batch_items, annotation_assignments | a batch item is one image; unique `(batch_item_id, annotator_id)`; policy is immutable after annotation starts |
 | Annotation evidence | annotation_documents, annotation_objects, submissions | drafts belong to one assignment; a submitted revision is immutable; at most one accepted submission per assignment |
-| Resolution | resolution_runs, resolution_inputs, resolved_annotations, adjudications | accepted canonical version is explicit; raw inputs are never overwritten; one active resolution job per item/config fingerprint |
+| Label import | annotation_imports, annotation_import_files, imported_seed_documents | owner/manager-only before assignment distribution; source mapping and class-index snapshot are immutable; seeds are never consensus votes |
+| Resolution | resolution_runs, resolution_inputs, resolution_work_items, resolution_leases, resolved_annotations, adjudications | a work item may be derived for object/instance review; accepted canonical version is explicit; raw inputs are never overwritten |
 | Annotator performance | resolution_object_evidence, annotator_performance_observations, annotator_performance_summaries | observations are project-scoped, immutable, and tied to the accepted resolution version; summaries are regenerable caches, never the source of truth |
 | Operations | idempotency_records, outbox_events, worker_jobs, audit_entries | repeated keys return the original result for the same actor, route, and body |
 
 Persist all geometry in original-image pixel coordinates and retain original
-dimensions. A lease is exclusive only for an assignment. Consequently, two
-configured annotators may simultaneously lease different assignments for the
-same media, while the same assignment can never have two live leases.
+dimensions. Every member of an image's selected initial cohort may independently
+annotate their direct assignment. A lease is considered only for a manual
+resolution work item and never controls annotation access.
 
 Annotators must not receive peer drafts, submissions, identities, agreement
 scores, or consensus results until they submit their own assignment. This
@@ -251,32 +284,45 @@ remain, with the following additions or semantic changes.
 | `GET/PUT` | `/api/v1/projects/{project_id}/annotation-policy` | Read or version-update the default policy |
 | `GET/PATCH` | `/api/v1/projects/{project_id}/batches/{batch_id}` | Read progress or update policy while `preparing` |
 | `POST` | `/api/v1/projects/{project_id}/batches/{batch_id}/start` | Snapshot policy, validate members, and create assignments atomically |
+| `GET` | `/api/v1/projects/{project_id}/review-assignments` | List the caller's candidate-review assignments without peer evidence |
+| `GET` | `/api/v1/projects/{project_id}/review-assignments/{assignment_id}` | Open the caller's scoped image-label or candidate review context |
+| `PUT` | `/api/v1/projects/{project_id}/review-assignments/{assignment_id}/draft` | Save an optimistic candidate-review draft |
+| `POST` | `/api/v1/projects/{project_id}/review-assignments/{assignment_id}/submit` | Submit immutable candidate-review evidence |
 | `GET` | `/api/v1/projects/{project_id}/batches/{batch_id}/resolutions` | List resolution/review status for managers |
 | `GET` | `/api/v1/projects/{project_id}/batch-items/{item_id}/evidence` | Manager view of raw submissions, metrics, and resolution history |
 | `POST` | `/api/v1/projects/{project_id}/batch-items/{item_id}/resolve` | Retry a resolver with a versioned configuration |
-| `POST` | `/api/v1/projects/{project_id}/batch-items/{item_id}/adjudicate` | Submit an audited canonical document or accept a proposed result |
+| `POST` | `/api/v1/projects/{project_id}/resolution-work-items/{item_id}/adjudicate` | Submit an audited canonical document or accept a resolution proposal for an image case or derived object/instance |
 | `GET` | `/api/v1/projects/{project_id}/annotator-performance` | Authorized project-scoped aggregate performance summaries and sample sizes |
 
-A policy representation includes `mode`, ordered `annotator_ids`,
-`resolver`, `resolver_version`, task-specific `parameters`, review thresholds,
-and `version`. In `single` mode, `annotator_ids` may be empty to mean any
-eligible project annotator. In `consensus` mode the explicit snapshotted group
-is required.
+A policy representation includes `mode`, ordered `annotator_ids`, nullable
+`required_consensus_annotations` and `required_consensus_reviewers`, `resolver`,
+`resolver_version`, task-specific `parameters`, review thresholds, and
+`version`. In `single` mode, `annotator_ids` may be empty to mean any eligible
+project annotator and both counts must be absent or `null`. In `consensus` mode
+the explicit snapshotted pool and both counts are required; the initial count
+is at least two, the review count is at least one, and their sum cannot exceed
+the pool size.
 
-### Queue, leases, and annotation documents
+### Image-assignment queues and annotation documents
 
-The scoped iteration queue remains the normal annotator entry point, but it
-returns the current user's assignments rather than globally locked images.
+The scoped assignment queue remains the normal annotator entry point, but it
+returns the current user's direct image assignments rather than globally locked
+images.
 Queue items include `assignment_id`, `media_id`, the caller's assignment
 status, and aggregate batch progress that does not disclose peer identities or
-content. The lease-acquisition request may specify `assignment_id`; a “next”
-request atomically selects one eligible assignment for the caller.
+content. Opening an assignment never claims or leases it.
 
-Lease, draft, completion, and assisted-segmentation routes may retain their
-URLs, but completion returns the accepted submission and current item
-resolution status. It does not imply that the media is resolved. Recovery
-snapshots and optimistic versions are keyed by `assignment_id` plus the draft
-version, not by media alone.
+Draft, completion, and assisted-segmentation routes use `assignment_id`.
+Completion returns the accepted submission and current image resolution status;
+it does not imply that the media is resolved. Recovery snapshots and optimistic
+versions are keyed by `assignment_id` plus the draft version, not by media alone.
+
+Candidate-review queues are separate from full-image assignment queues. A
+reviewer can read, save, and submit only an assignment made directly to them,
+and receives the source image plus the single image-label or candidate context.
+The response contains no unrelated candidates, peer evidence, vote counts, or
+resolver diagnostics. Owners/managers inspect those through manager evidence
+resources; only the Phase 6 resolution service creates review assignments.
 
 `GET /api/v1/media/{media_id}/annotations` must be replaced or narrowed because
 “current annotation” is ambiguous. Use explicit views:
@@ -291,7 +337,7 @@ Iteration/batch responses distinguish at least:
 
 - total images and resolved images;
 - total assignments and submitted assignments;
-- available and leased assignments;
+- available, in-progress, and submitted assignments;
 - items awaiting resolution and items requiring review.
 
 Add stable conflict/error codes including `policy_locked`,
@@ -299,13 +345,15 @@ Add stable conflict/error codes including `policy_locked`,
 `resolution_not_ready`, `resolution_config_conflict`, and
 `adjudication_required`.
 
-Add authorization actions `manage_annotation_policy`, `read_annotation_evidence`,
-`run_resolution`, `adjudicate`, and `read_annotator_performance`. Owners and
-managers receive these actions; annotators do not. Continue to centralize the complete matrix in
-`services/authorization.py`.
+Add authorization actions `manage_annotation_policy`, `work_candidate_review`,
+`read_annotation_evidence`, `run_resolution`, `adjudicate`, and
+`read_annotator_performance`. Any directly assigned authorized annotator may
+use `work_candidate_review` for that assignment only. Owners and managers
+receive the evidence, resolution, adjudication, and performance actions.
+Continue to centralize the complete matrix in `services/authorization.py`.
 
-Add events `assignment.leased`, `assignment.released`,
-`annotation.submitted`, `resolution.started`, `resolution.completed`,
+Add events `assignment.updated`, `annotation.submitted`,
+`resolution.started`, `resolution.completed`,
 `resolution.review_required`, and `resolution.adjudicated`. Events are hints;
 REST remains authoritative. Annotator-facing event data must not leak blind
 peer evidence.
@@ -320,40 +368,46 @@ peer evidence.
   project columns.
 - Add models and repositories under `dada_api/models/` and
   `dada_api/repositories/` for classes, members, ingestion, splits, iterations,
-  batches, assignments, leases, documents, submissions, resolutions, raw-to-
+  batches, assignments, documents, submissions, resolution work items/leases, resolutions, raw-to-
   canonical object evidence, and annotator performance observations/summaries.
 - Add Pydantic schemas under `dada_api/schemas/` for policy discriminated
   unions, assignment queues, evidence, diagnostics, and adjudication. Validate
   resolver/task compatibility at the service boundary.
 - Replace the Phase 1 project placeholders in
   `api/v1/endpoints/projects.py`; add endpoints/modules for uploads, iterations,
-  batches, assignments/leases, annotations, resolutions, statistics, and
+  batches, assignments, annotations, resolution work items, resolutions, statistics, and
   events. Retire the global prototype queue once the scoped assignment queue is
   live.
 - Extend `services/authorization.py` with the new manager actions and add
   services for policy snapshotting, assignment generation, batch progress,
   resolution scheduling, and adjudication.
 - Introduce independent `LearningAdapter` and `ConsensusResolver` ports. The
-  consensus worker may use NumPy/SciPy/image libraries, Cleanlab, and crowd-kit,
-  but FastAPI and ORM objects must not cross the port. Implement the registered
+  consensus worker may use NumPy/SciPy/image libraries and crowd-kit, but its
+  class resolvers are DADA-owned and accept only human-label observations.
+  FastAPI and ORM objects must not cross the port. Implement the registered
   adapters and two-stage detection/segmentation behavior specified in the
   [classification](consensus/classification.md),
   [detection](consensus/detection.md), and
   [segmentation](consensus/segmentation.md) strategy documents.
-- Add Cleanlab and crowd-kit in an isolated, version-pinned consensus worker
-  dependency group when Phase 6 begins. The API process does not import either
-  package at startup; a missing or incompatible optional dependency causes a
-  capability to be unavailable, never a silent strategy substitution.
-- Use a transactional outbox to schedule resolution exactly after the last
-  required submission commits. Worker result ingestion must tolerate retries,
-  duplicate results, stale configuration, timeouts, and process restarts.
+- Add crowd-kit in an isolated, version-pinned consensus worker dependency
+  group when Phase 6 begins. The API process does not import it at startup; a
+  missing or incompatible optional dependency makes only its mask-refinement
+  capabilities unavailable. Native class strategies remain versioned
+  capabilities and never silently substitute for one another.
+- Phase 5.1 uses a transactional outbox to persist exactly one
+  `consensus.initial_evidence_ready.v1` domain event with the final required
+  submission for each batch-item evidence generation. Reopening or reassigning
+  submitted work advances that generation, and consumers reject events that no
+  longer match the batch item. Phase 6 consumes current events and owns
+  worker-job creation, transport, retries, duplicate/stale result handling,
+  timeouts, and process restarts.
 - Export only accepted resolved documents to training/evaluation. Record the
   exact resolution IDs in model-run dataset manifests.
 - Derive and persist project-scoped annotator performance observations when a
   resolution is accepted or adjudicated, then rebuild affected summary rows
   idempotently. Keep resolver diagnostics separate from these per-annotator
-  observations so later confidence-weight calculations can select only
-  eligible evidence.
+  observations so Phase 6 reliability-weight and Dawid-Skene snapshots can
+  select only eligible independent evidence.
 - Add Alembic migrations, deterministic OpenAPI regeneration, and database
   constraints for all stated uniqueness and immutability rules.
 
@@ -368,7 +422,9 @@ The required changes are summarized here to make API dependencies explicit:
   `project-api.ts` with an annotation-strategy step. The owner selects `single`
   or `consensus`; consensus requires at least two validated project annotators,
   shows the task-appropriate resolver and thresholds, and summarizes the
-  assignment cost (`images × annotators`) before creation/activation.
+  assignment cost (`images × annotators`) before creation/activation. Phase 5
+  also adds the persisted active-learning/random acquisition choice and an
+  accurate review summary for both paths.
 - Because members are currently created after the project, keep the creation
   workflow transactional at the UX level: create the draft, add/resolve member
   usernames, save the policy using returned user IDs, upload, then activate.
@@ -376,16 +432,16 @@ The required changes are summarized here to make API dependencies explicit:
 - Revise `features/annotation/types.ts` and `annotation-api.ts` around
   assignments and separate submission/resolution status. Prefer generated
   OpenAPI types and small view-model adapters over duplicating wire shapes.
-- Update `AnnotationWorkspacePage.tsx` so queue navigation, lease acquisition,
-  draft recovery, completion, and shortcuts use `assignment_id`. Do not hide an
+- Update `AnnotationWorkspacePage.tsx` so queue navigation, direct assignment
+  opening, draft recovery, completion, and shortcuts use `assignment_id`. Do not hide an
   image merely because another group member is editing their own assignment,
   and do not show peer names or annotations in the ordinary workspace.
 - Update `ProjectActivityPage.tsx` to show image resolution progress separately
   from assignment submission progress, include `consolidating` and
   `review_required`, and link managers to unresolved items.
 - Add a manager-only consensus review feature and route. Reuse the image/canvas
-  rendering primitives to overlay color-coded submissions and the proposed
-  resolution, display task-specific agreement metrics, and allow accepting,
+  rendering primitives to overlay color-coded submissions and the resolution
+  proposal, display task-specific agreement metrics, and allow accepting,
   editing, or replacing the canonical document. Make provenance visible and
   every adjudication action explicit.
 - Update real-time invalidation handling for assignment/resolution events and
@@ -497,7 +553,7 @@ offset, checksum, path, size, retry, and cancellation cases pass against the
 configured shared-server volume store. Cancellation and project deletion leave
 no readable media or temporary upload parts behind.
 
-### Phase 4: activation, reproducible selections, annotation batches, and user administration
+### Phase 4: activation, reproducible selections, annotation batches, and user administration — completed 2026-09-15
 
 User administration is a separate global-administration workstream delivered
 alongside batch activation. A project owner or manager never receives these
@@ -545,8 +601,16 @@ Stable errors include `username_taken`, `user_in_use`,
 `last_active_administrator`, `self_administration_change`, `version_conflict`,
 and `current_password_incorrect`.
 
-- Freeze train/test membership, create initial/test/acquisition selections, and
-  record strategy, seed, model/run identity, and selection inputs.
+- Freeze train/validation/test membership and record strategy, seed, and
+  selection inputs. The required Phase 4.1 correction creates complete
+  validation/test batches and only the resolved first training batch.
+- Add draft dataset preparation: `split` or random-only `single_batch`; lock
+  the prepared media/classes/layout before label import and reset preparation
+  plus draft imports when those inputs change.
+- Add owner/manager-only YOLO-detection and COCO-segmentation import sessions.
+  Validate source class indexes against project `display_order`, preserve audit
+  provenance, and seed annotator drafts without creating submissions or
+  canonical resolutions.
 - Create an annotation batch for each selected set, snapshot its policy, and
   generate assignments atomically when it starts.
 - Add batch/iteration state services and prevent policy edits after start.
@@ -562,48 +626,129 @@ App work:
 
 Exit gate: the same input and seed reproduce selection; test media never enters
 acquisition; every consensus batch item has exactly one assignment per
-snapshotted annotator; failed starts roll back completely. Administrators can
+selected initial-cohort annotator; failed starts roll back completely. Administrators can
 create, update, reset, disable, and safely remove eligible users; all users can
 change their own password; no non-administrator can access global user actions.
 
-### Phase 5: assignment queues, leases, drafts, and submissions
+### Mandatory decision gate for Phases 5–9
 
-- Implement caller-scoped queues and atomic assignment leasing, renewal,
-  release, expiry, and manager revocation/reassignment.
+Phases 5–9 **must not start implementation** while any API decision in the
+[API register](#pending-decision-register-for-phases-5-9) or App decision in
+the [App register](../../dada-app/docs/annotator-disagreement-adaptation-plan.md#pending-decision-register-for-phases-5-9)
+assigned to that phase is unresolved. Before code, migrations, schemas, or UI
+work begins:
+
+1. create or update `docs/phases/phase_N.md`;
+2. add a **Decisions** section that resolves every decision ID assigned to the
+   phase, including rationale, rejected alternatives, contract and migration
+   effects, and the approving owner/date;
+3. update the decision's status in this plan and link to the decision record;
+4. regenerate or approve affected API schemas/examples before dependent App
+   work begins; and
+5. for Phase 6, also complete and approve
+   [Consensus Engine Requirements](consensus-engine-requirements.md).
+6. for Phase 5, also implement and verify every required correction in the
+   [Phase 4.1 annotation-sequence revision plan](phase-4-annotation-sequence-revision-plan.md),
+   then reset and rebuild development projects as that plan requires.
+
+Discovery and experiments may inform a decision, but no production
+implementation may be merged under the phase until this gate is satisfied.
+
+### Phase 5: image-assignment queues, drafts, and submissions
+
+**Start gate:** first complete the [Phase 4.1 annotation-sequence revision
+plan](phase-4-annotation-sequence-revision-plan.md), including its required
+verification and development-project reset/rebuild. Then resolve API decisions
+`P5-01`–`P5-06` and App decisions `A5-01`–`A5-04` in
+`docs/phases/phase_5.md`, then change their status in both plans. Phase 5
+implementation must not start before both prerequisites are satisfied.
+
+- Extend project creation with an explicit acquisition strategy: use active
+  learning or do not use active learning. Persist the choice as a versioned,
+  API-visible project setting and return it in project reads.
+- Persist the selected dataset layout. `single_batch` is allowed only for the
+  random strategy and creates no iterations; `split` remains required for
+  active learning.
+- When active learning is not selected, Phase 7 will create reproducible random
+  acquisition batches from the current eligible unlabeled pool only after the
+  preceding image annotations have accepted resolutions. They record strategy,
+  server-generated seed, ordered input fingerprint, requested size, and
+  selected media IDs. Validation and test media are never eligible.
+- When active learning is selected, acquisition is delegated to the versioned
+  learning boundary delivered in Phase 7. Phase 5 defines the contract and
+  state transition without inventing model scores or a temporary algorithm.
+
+- Implement caller-scoped queues of direct image assignments. An assigned
+  annotator opens and annotates the complete image directly: do not implement
+  claim, lease, renewal, expiry, or release endpoints for annotation work.
 - Implement optimistic draft versions and immutable, idempotent final
-  submissions with task/geometry validation.
+  full-image submissions with task/geometry validation. Detection and
+  segmentation objects are entries inside the image document, not batch items.
+- At assignment creation, clone any validated imported seed document into each
+  annotator's editable draft. A later save/submission is authored by that
+  annotator while retaining import provenance; imports themselves cannot enter
+  single-mode resolution or consensus.
 - In single mode, create the canonical resolution transactionally from the
   submitted document. In consensus mode, transition the item to resolution
   readiness only after every required assignment is submitted.
 
 App work:
 
-- Convert the existing workspace, recovery, queue, and annotation API code from
-  media-exclusive leases to assignment-exclusive leases while keeping peer
+- Add the active-learning choice to project creation and review. Explain that
+  disabling it makes each acquisition batch a random sample of the remaining
+  unlabeled pool; do not describe that path as model-guided.
+- Convert the existing workspace, recovery, queue, and annotation API code
+  from media-exclusive leases to direct image assignments while keeping peer
   work blind.
 - Follow the App plan's
-  [Phase 5 assignment-workspace work](../../dada-app/docs/annotator-disagreement-adaptation-plan.md#phase-5-assignment-workspace).
+  [Phase 5 image-assignment workspace work](../../dada-app/docs/annotator-disagreement-adaptation-plan.md#phase-5-image-assignment-workspace).
 
-Exit gate: concurrent database tests prove that two group members can lease
-different assignments for the same media, but no assignment can be leased
-twice; stale drafts, expired leases, duplicate completions, and cross-user
-access fail correctly.
+Exit gate: project creation persists the acquisition strategy; direct image
+assignments permit every selected initial-cohort annotator to independently
+annotate the same image; and stale drafts, duplicate completions, and
+cross-user access fail correctly. Acquisition production remains blocked until
+Phase 6 has accepted resolutions for the initial images and Phase 7 performs
+the random or model-guided selection.
+
+### Phase 5.1: consensus cohort and review-assignment revision
+
+**Gate:** complete and verify the [Phase 5.1 consensus cohort and
+review-assignment revision](phases/phase_5.1.md). It replaces the prior
+all-group-per-image assignment rule with frozen per-image initial cohorts and
+candidate-scoped review evidence. Phase 5.1 also provides the minimum durable
+input-snapshot, work-item, review-assignment, review-submission, and outbox
+foundation. It emits `consensus.initial_evidence_ready.v1`; it does not create
+or execute a resolver worker job.
 
 ### Phase 6: consensus engine, diagnostics, and adjudication
+
+**Start gate:** complete Phase 5.1, resolve API decisions `P6-01`–`P6-08` and App decisions
+`A6-01`–`A6-04` in [Phase_6](phases/phase_6.md), complete every blocking item in
+[Consensus Engine Requirements](consensus-engine-requirements.md), and mark
+that document **Approved** before implementing the consensus engine.
 
 - Define the versioned resolver command/result protocol and durable resolution
   jobs. First provide a deterministic fake covering success, ambiguity,
   invalid output, retries, duplicates, timeout, and permanent failure.
-- Implement the user-selectable Cleanlab class resolvers, detection
-  identification/class-disambiguation then box refinement, and segmentation
-  instance/class disambiguation then crowd-kit/STAPLE mask refinement described
-  in the [classification](consensus/classification.md),
+- Implement and fixture-test the native `categorical_vote`,
+  `multilabel_binary_vote`, and `dirichlet_vote` strategies. Implement
+  `reliability_weighted_vote` and `dawid_skene` in the same phase with explicit
+  evidence sufficiency, class-coverage, identifiability, convergence, and
+  immutable parameter-snapshot gates. No class resolver accepts model output.
+- Integrate those strategies with detection identification/class
+  disambiguation then box refinement, and segmentation instance/class
+  disambiguation then crowd-kit/STAPLE mask refinement described in the
+  [classification](consensus/classification.md),
   [detection](consensus/detection.md), and
   [segmentation](consensus/segmentation.md) strategy documents.
-- Persist disagreement diagnostics, proposed/accepted resolution versions, and
+- Persist disagreement diagnostics, resolution-proposal/accepted-resolution versions, and
   immutable provenance. Persist raw-to-canonical mappings and the task-specific
   annotator performance observations defined above. Enforce review thresholds
   and build manager evidence, retry, and adjudication endpoints.
+- Create resolution work items only from image-level consensus cases. For
+  detection and segmentation, candidate objects/instances may become distinct
+  manual review work items. A resolution lease, if approved, applies only to
+  one such manual work item, never to an annotation assignment.
 
 App work:
 
@@ -613,19 +758,33 @@ App work:
   [Phase 6 resolution and adjudication work](../../dada-app/docs/annotator-disagreement-adaptation-plan.md#phase-6-resolution-and-adjudication).
 
 Exit gate: golden fixtures for all three task types produce deterministic
-results; low agreement reaches review; no raw submission is mutated; an
-adjudication can close an item; duplicate worker results cannot create two
-accepted resolutions; accepted and adjudicated fixtures create correct,
-project-scoped class-retention and box/mask-agreement observations without
-duplicating them on worker retry.
+results; all three initial strategies pass task-appropriate fixtures; the two
+conditional strategies pass both eligible and ineligible-corpus fixtures; low
+agreement reaches review; no raw submission is mutated; an adjudication can
+close an item; duplicate worker results cannot create two accepted resolutions;
+accepted and adjudicated fixtures create correct, project-scoped
+class-retention and box/mask-agreement observations without duplicating them on
+worker retry.
 
 ### Phase 7: learning boundary, exports, metrics, and assisted segmentation
 
+**Start gate:** resolve API decisions `P7-01`–`P7-05` and App decisions
+`A7-01`–`A7-03` in `docs/phases/phase_7.md`, then change their status in both
+plans.
+
 - Implement the versioned learning port, worker jobs, transactional outbox,
   deterministic training/acquisition adapter, progress, ETA, retries, and
-  failure recovery.
+  failure recovery. Create the first acquisition only after all initial images
+  have accepted resolutions: random selection may proceed directly; active
+  learning first trains and evaluates from the accepted initial resolutions.
 - Generate dataset manifests only from accepted resolution IDs and include
   resolution provenance in model-run lineage.
+- After a model-guided acquisition selection is finalized, optionally generate
+  a model seed for each selected next-batch image during batch preparation.
+  Record the model run, artifact/version, media version, generation parameters,
+  and seed hash; copy the seed into each selected annotator's independent draft.
+  A model seed remains optional assistance and never counts as a submission or
+  consensus vote.
 - Implement authorized assisted-segmentation dispatch/results. Its output is an
   annotator aid inside an assignment, not an independent consensus vote.
 - Add quality statistics such as review rate and inter-annotator agreement
@@ -641,6 +800,10 @@ success, retry, duplicate, delayed, timeout, and failure paths advance durable
 state correctly.
 
 ### Phase 8: real-time delivery and production hardening
+
+**Start gate:** resolve API decisions `P8-01`–`P8-04` and App decisions
+`A8-01`–`A8-03` in `docs/phases/phase_8.md`, then change their status in both
+plans.
 
 - Add short-lived single-use WebSocket tickets, committed outbox events, and
   monotonic per-project sequences for assignments, resolutions, iterations,
@@ -658,10 +821,15 @@ contention, consensus bursts, and event fan-out.
 
 ### Phase 9: coordinated release acceptance and documentation
 
+**Start gate:** resolve API decisions `P9-01`–`P9-03` and App decisions
+`A9-01`–`A9-02` in `docs/phases/phase_9.md`, then change their status in both
+plans.
+
 - Update App requirements, architecture, API contract, testing guide, API
   development guide, README files, and generated OpenAPI to use assignment and
   resolution terminology consistently.
-- Add ADRs for policy snapshots, assignment-scoped leases, blind annotation,
+- Add ADRs for policy snapshots, direct image assignments, resolution-work-item
+  leases, blind annotation,
   task-specific consensus, manual adjudication, PostgreSQL authority, outbox,
   and learning/consensus adapter boundaries.
 - Publish a compatibility record tying the App release to an OpenAPI version,
@@ -682,7 +850,7 @@ browser tests, the minimum regression matrix includes:
 
 1. Policy version conflicts, task/resolver compatibility, group membership,
    policy locking, member removal, reassignment, and audit history.
-2. Deterministic assignment generation and concurrent lease behavior at the
+2. Deterministic assignment generation and direct concurrent image work at the
    assignment level, including simultaneous work on the same image.
 3. Blindness: annotators cannot read peer drafts, submissions, identity,
    metrics, resolution state details, or manager evidence before submission.
@@ -693,8 +861,17 @@ browser tests, the minimum regression matrix includes:
 6. Iteration closure based on resolved images rather than submission counts and
    strict exclusion of unresolved/raw evidence from exports.
 7. Browser journeys for single mode, two-person consensus, simultaneous same
-   image work, lease loss, offline recovery per assignment, automatic
-   resolution, manual adjudication, polling fallback, and sequence gaps.
+   image work, offline recovery per assignment, automatic resolution, manual
+   adjudication with a resolution lease when enabled, polling fallback, and
+   sequence gaps.
+8. Project creation and iteration journeys for active-learning acquisition and
+   reproducible random acquisition, including exclusion of validation/test and
+   previously selected media.
+9. Dataset preparation for split and static random `single_batch` projects;
+   active-learning rejection for static projects; YOLO detection and COCO
+   segmentation imports; class-index/path validation; import audit provenance;
+   seeded drafts for every assigned annotator; and proof that imports never
+   become submissions, consensus votes, or accepted resolutions on their own.
 
 Repository/service integration tests must use PostgreSQL rather than an
 in-memory substitute. Consensus algorithm tests use small committed golden
@@ -703,6 +880,38 @@ schemas, examples, error envelopes, idempotency, cursors, and required headers
 are contract-tested, not just status codes.
 
 ## Decisions made and required before dependent phases
+
+### Pending decision register for Phases 5–9
+
+Every entry below is **PENDING**.
+“Document before start” means the decision
+must be resolved in the matching `docs/phases/phase_N.md` under the mandatory
+gate above. A phase cannot be declared started while one of its entries remains
+pending. App-specific decisions are listed separately in the
+[App decision register](../../dada-app/docs/annotator-disagreement-adaptation-plan.md#pending-decision-register-for-phases-5-9)
+and share the same gate and decision record.
+
+| ID | Pending decision | Required documented outcome |
+| --- | --- | --- |
+| `P7-01` | Learning and export protocol | Versioned command/result envelopes, manifest format, artifact storage, accepted-resolution lineage, transport-independent errors, and compatibility policy |
+| `P7-02` | Active-learning implementation | Initial model/training adapter, acquisition score and tie-breaking, cold-start behavior, reproducibility inputs, model/run retention, and behavior when the adapter is unavailable |
+| `P7-03` | Iteration and evaluation policy | Available user-selectable validation metrics and thresholds, comparison direction, training/evaluation cadence, interaction between the user-defined maximum acquisition-iteration count and metric threshold, retry/resume semantics, ETA/progress contract, and failure rollback. The initial training batch is excluded from the acquisition-iteration count; every acquisition follows accepted consensus resolutions; and test evaluation is final-only, as fixed by the [Phase 4.1 revision plan](phase-4-annotation-sequence-revision-plan.md). |
+| `P7-04` | Assisted-segmentation provider | Model/provider, request/result schema, artifact/version provenance, limits/timeouts, failure UX contract, and confirmation that suggestions never count as votes |
+| `P7-05` | Quality-statistics publication | Metrics/formulas, authorized roles, minimum sample sizes, suppression/privacy rules, refresh cadence, and whether exports include aggregates |
+| `P8-01` | Event delivery contract | WebSocket topology, ticket TTL/single-use rules, sequence scope and retention, event schemas/redaction, reconnect/gap algorithm, and polling fallback cadence |
+| `P8-02` | Public and worker resource limits | Per-route/user/project rate limits, upload and signed-URL expiry, consensus/training concurrency, queue backpressure, and overload errors |
+| `P8-03` | Reliability and data operations | Service objectives, metrics/alerts, trace sampling, backup schedule, restore drill, RPO/RTO, retention/purge schedule, and runbook owners |
+| `P8-04` | Production deployment topology | API/worker/Redis/PostgreSQL placement, worker sizing/isolation, secret management, rolling restart behavior, and failure-domain assumptions |
+| `P9-01` | Release compatibility freeze | Supported App/API/OpenAPI, migration head, resolver/package versions, browser matrix, and upgrade/downgrade compatibility window |
+| `P9-02` | Release and migration procedure | Deployment order, database migration/rollback rules, worker drain, feature flags if any, rollback limits, and backup checkpoint |
+| `P9-03` | Acceptance ownership | Canonical acceptance dataset, performance/accessibility/security thresholds, responsible approvers, evidence location, and release sign-off procedure |
+
+Phase 5 API decisions `P5-01`–`P6-06` and App decisions `A5-01`–`A5-04`
+are maintained in the canonical [Phase 5 decision record](phases/phase_5.md). COMPLETED on 2026-09-30.
+
+
+Phase 6 API decisions `P6-01`–`P6-08` and App decisions `A6-01`–`A6-04`
+are maintained in the canonical [Phase 6 decision record](phases/phase_6.md).
 
 ### Phase 3 storage and retention — settled
 
@@ -720,18 +929,6 @@ phase may add the alternative policy of immediate temporary-part cleanup plus
 soft deletion of projects for a fixed grace period, with a restore flow and a
 scheduled permanent purge.
 
-- Phase 6: pin compatible Cleanlab and crowd-kit versions; define the initial
-  capability-exposed parameter schemas; select the
-  maintained STAPLE implementation or approve an internal implementation
-  validated against reference fixtures; set initial per-task thresholds using
-  representative labeled data rather than arbitrary defaults.
-- Phase 6: decide whether manager adjudication may be performed by the same
-  person who contributed a raw submission. The conservative default is to
-  allow it but record the conflict in provenance; regulated deployments may
-  require an independent adjudicator.
-- Phase 7: define the learning command/result protocol and dataset export
-  format. Celery/Redis is transport, not the domain contract.
-
 The Phase 1 deployment decision remains unchanged: a reverse proxy presents
 App and API as one origin so refresh cookies remain first-party and
 SameSite-compatible. The Phase 2 identity decision also remains unchanged:
@@ -747,7 +944,7 @@ it will migrate existing policy values to this target pipeline vocabulary:
 
 | Task | Phase 2 provisional ID | Target pipeline ID |
 | --- | --- | --- |
-| Classification | `majority_vote` | `cleanlab_multiannotator` |
+| Classification | `majority_vote` | `statistical_class_consensus` |
 | Detection | `two_stage_box_fusion` | `two_stage_detection_consensus` |
 | Segmentation | `two_stage_mask_fusion` | `two_stage_segmentation_consensus` |
 
@@ -769,16 +966,16 @@ generic review-policy value, not as an algorithm tuning control.
 
 ## Explicitly deferred work
 
-- Adaptive annotator reliability weighting (for example Dawid-Skene) remains
-  deferred as a consensus input. The project-scoped evidence and summaries
-  required to evaluate it are delivered in Phases 6–7, but activation requires
-  adequate adjudicated/gold or cross-fitted evidence, bias monitoring, and a
-  separate policy/versioning decision.
-- Partial quorums drawn from a larger annotator pool.
+- GLAD and independent Bayesian classifier combination class resolvers. Their
+  identifiability, corpus-size, convergence, and resource policies require a
+  later decision before they can be advertised.
+- Dynamic or adaptive cohort resizing after the initial and review cohorts are
+  frozen.
 - Cross-image or temporal consensus for video.
 - Automated annotator scoring, ranking, or punitive performance workflows.
-- A concrete production active-learning/model-training implementation; it must
-  plug into the learning port without taking ownership of HTTP or persistence.
+- Additional production active-learning/model-training adapters beyond the
+  initial Phase 7 decision. Every adapter must plug into the learning port
+  without taking ownership of HTTP or persistence.
 
 These deferrals do not defer the durable policy, assignments, independent raw
 submissions, task-specific resolver boundary, disagreement metrics, manual

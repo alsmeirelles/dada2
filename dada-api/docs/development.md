@@ -1,9 +1,11 @@
 # DADA API Development
 
 This guide covers the Phase 0 service foundation, the Phase 1 identity, session,
-and authorization layer, and the Phase 2 project setup, membership, and
-annotation policy. Concrete active-learning and GPU workers are intentionally
-not part of these phases.
+and authorization layer, the Phase 2 project setup, membership, and annotation
+policy, the Phase 3 ingestion and media store, the Phase 4 user administration,
+activation, and annotation batches, and the Phase 6 consensus-resolution engine.
+Concrete active-learning and GPU workers are intentionally not part of these
+phases.
 
 ## Prerequisites
 
@@ -21,12 +23,21 @@ make sync-dev
 make infra-up
 make migrate
 make bootstrap-admin
-make run
+```
+
+Then run the API and consensus processes in separate terminals:
+
+```bash
+make run                              # terminal 1: the API
+make consensus                        # terminal 2: relay and both worker queues
 ```
 
 A freshly migrated database contains no users and exposes no route that can
 create one. `make bootstrap-admin` creates the initial administrator; see
 [Administrator bootstrap](#administrator-bootstrap) below.
+
+Consensus projects also need the outbox relay and the resolver workers; see
+[Consensus engine](#consensus-engine-phase-6).
 
 The default install deliberately excludes CUDA and model packages. When the
 concrete learning implementation is developed later, install its isolated
@@ -128,6 +139,44 @@ default to assume.
 
 API startup neither creates nor resets credentials.
 
+## User administration
+
+Once the first administrator exists, further accounts are created over HTTP.
+These routes are global authority: they require `is_administrator` and are not
+reachable through any project role, however senior.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/users` | Cursor-paginated list, optional `active` filter |
+| `POST` | `/api/v1/users` | Create an account |
+| `GET` | `/api/v1/users/{user_id}` | Read one account |
+| `PATCH` | `/api/v1/users/{user_id}` | Versioned update of profile and access |
+| `POST` | `/api/v1/users/{user_id}/reset-password` | Administrator password reset |
+| `DELETE` | `/api/v1/users/{user_id}` | Terminal removal, version in `If-Match` |
+| `POST` | `/api/v1/auth/me/password` | Any active user changes their own password |
+
+`username` is immutable after creation and is simply absent from the update
+contract. `display_name`, `is_active`, and `is_administrator` are editable with
+an optimistic `version`; a stale one returns `409 version_conflict`.
+
+Deletion is terminal and carries the expected version in `If-Match` — the bare
+number, quotes tolerated. A missing or unreadable header is
+`400 invalid_if_match`. Deletion is refused with `409 user_in_use` while
+anything still references the account: an owned project, an audit entry the
+user authored, the bootstrap record, a snapshotted consensus group, or an
+assignment. Those references exist so history stays truthful, so
+`is_active=false` is the reversible way to withdraw access instead.
+
+Two protections guard the installation. Withdrawing administration or access
+from the only active administrator returns `409 last_active_administrator`,
+which is checked first because it is the more specific fact. With another
+administrator still active, an administrator withdrawing their *own* access
+returns `409 self_administration_change`. Demoting a peer stays allowed.
+
+Password reset, self-service change, and deactivation revoke every refresh
+session the target holds. Deletion removes them outright. Passwords are 8–128
+characters and never appear in a response, a log line, or an audit payload.
+
 ## Sessions and refresh credentials
 
 `POST /api/v1/auth/token` returns a short-lived bearer access token and sets a
@@ -178,25 +227,37 @@ Membership and policy changes write an audit entry in the same transaction as
 the change, carrying the request's trace ID.
 
 `POST /api/v1/projects/{id}/activate` validates prerequisites and reports what
-is missing. Freezing the dataset split and opening the first annotation batch
-belong to Phase 4, and media does not exist before Phase 3, so every activation
-attempt currently reports missing media.
+is missing before doing anything. See [Activation and batches](#activation-and-batches).
 
 ## Consensus resolvers
 
-`dada_api/services/resolvers.py` is the single registry of resolver identifiers
-advertised per task through `GET /api/v1/capabilities`. Clients may only choose
-an advertised identifier; anything else is `422 unsupported_resolver`.
+Each task has exactly one top-level resolver pipeline, advertised with its
+selectable strategies and typed parameter descriptors through
+`GET /api/v1/capabilities` (`consensus_pipelines`):
 
-The current identifiers are a **provisional catalog**. Clients discover and
-persist them without hard-coding behavior around their names. Phase 6 will
-migrate them to the target pipeline vocabulary: `cleanlab_multiannotator`,
-`two_stage_detection_consensus`, and `two_stage_segmentation_consensus`.
-`staple` remains a segmentation-refinement option, never a top-level resolver.
-The Phase 2 parameter contract is closed: clients send `parameters: {}` and
-may expose only `review_thresholds.agreement`. Resolver-specific schemas,
-defaults, package versions, and advanced controls belong to Phase 6; the API
-stores the fields opaquely until then.
+| Task | Pipeline |
+| --- | --- |
+| `classification` | `statistical_class_consensus` |
+| `detection` | `two_stage_detection_consensus` |
+| `segmentation` | `two_stage_segmentation_consensus` |
+
+`dada_api/consensus/catalog.py` is the single catalog. A consensus policy names
+the task's pipeline as `resolver`. Its `parameters` and `review_thresholds` are
+closed, typed configurations:
+
+- omitted values take their defaults;
+- unknown keys, out-of-bounds values, and vote thresholds at or below 1/2
+  return `422 invalid_resolver_configuration`;
+- `resolver_version` is written by the API.
+
+Migration `0010` moved the provisional Phase 2 identifiers (`majority_vote`,
+`two_stage_box_fusion`, `two_stage_mask_fusion`) onto these pipelines with
+their default configuration.
+
+A strategy whose dependency is missing or incompatible, whose resource profile
+is unvalidated, or that an operator quarantined stays listed with its
+`unavailable_reason`. Nothing is ever substituted for it. Decisions are
+recorded in [phase_6.md](phases/phase_6.md#decisões).
 
 ## Dataset ingestion
 
@@ -227,6 +288,68 @@ stored once and referenced by two `media` rows, while two projects holding the
 same image keep independent copies. This makes deleting a project a single
 directory removal with no cross-project reference counting.
 
+## Activation and batches
+
+Activation is the moment a configured project becomes work. The current Phase 4
+implementation is superseded by the required [Phase 4.1 annotation-sequence
+revision plan](phase-4-annotation-sequence-revision-plan.md): activation must
+freeze `dataset_splits` for every image, create complete `test` and `validation`
+batches plus the resolved first `initial_training` image batch, copy the
+project's default policy onto each, and move the project from `draft` to
+`active`.
+
+Random projects may instead prepare a static `single_batch` layout: one
+all-images initial annotation batch, no train/validation/test rows, and no
+later training or acquisition iterations. Both layouts may use consensus.
+Before activation and before assignments exist, an owner/manager may import
+YOLO detection or COCO segmentation labels. Imports are audited seed documents
+that prefill each annotator's own draft; they are not submissions, votes, or
+canonical resolutions.
+
+The test half is drawn from the whole dataset first and the training set from
+what remains, so no image can reach both. That ordering is what makes the
+evaluation set genuinely held out rather than filtered out later.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/projects/{project_id}/batches` | Paginated batch inventory |
+| `GET` | `/api/v1/projects/{project_id}/batches/{batch_id}` | Policy snapshot and progress |
+| `PATCH` | `/api/v1/projects/{project_id}/batches/{batch_id}` | Edit the policy while `preparing` |
+| `POST` | `/api/v1/projects/{project_id}/batches/{batch_id}/start` | Freeze it and generate assignments |
+
+A batch carries a **copy** of the policy, not a reference to it. Editing the
+project default afterwards cannot reach work already in flight. The copy is
+editable while the batch is `preparing`; after `start` it is frozen and a
+further `PATCH` returns `409 policy_locked`, while a second start returns
+`409 batch_already_started`.
+
+Starting generates assignments atomically: one per snapshotted annotator per
+image in `consensus` mode, and one unclaimed assignment per image in `single`
+mode, where the policy names no owner. Validation runs before anything is
+created, so a refused start leaves no partial work behind.
+
+Image counts and assignment counts are reported separately, because one image
+carries one assignment per configured annotator and the two never coincide in
+consensus mode.
+
+### Reproducible selection
+
+Each batch records `selection_strategy`, `selection_seed`, and
+`selection_input_fingerprint` — the SHA-256 of the ordered candidate list.
+`services/selection.py` touches neither the database nor HTTP, so a stored
+selection can be recomputed from those recorded fields and compared.
+
+The seed is generated by the server, never supplied by a client: it is
+provenance, not a request parameter. The candidate order is
+`(relative_path, id)`, the same order the media inventory route returns, so the
+selection input is something a client can already read.
+
+An acquisition batch is created only after all initial image batch items have
+accepted consensus resolutions. Random acquisition may then select from the
+eligible train pool; active learning additionally needs a trained/evaluated
+model. The learning port delivers that orchestration, and the `purpose` column
+already carries the acquisition value.
+
 ## Deletion and retention
 
 Cancelling an upload and deleting a project both purge immediately and
@@ -242,9 +365,265 @@ project, matching the existing treatment of `activate_project`.
 
 ## Current placeholders
 
-Existing prototype queue and inference routes remain so later phases can evolve
-them without losing behavior.
+The assisted-segmentation inference route remains a `501` placeholder until
+Phase 7. The prototype `/api/v1/queue` routes were removed in Phase 5; see
+[Image assignments](#image-assignments-phase-5).
 
 `GET /api/v1/capabilities` is served from validated settings and now advertises
 `upload_session_ttl_hours` alongside the existing upload limits, which this
 phase began enforcing.
+
+## Dataset preparation (Phase 4.1)
+
+A draft is prepared explicitly once its classes and media are in place, and
+activation only locks what preparation materialised. Decision records are in
+[phase_4.1.md](phases/phase_4.1.md).
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/projects/{project_id}/dataset-layout` | Layout, split sizes, batches, training pool, import |
+| `POST` | `/api/v1/projects/{project_id}/dataset-layout/prepare` | Draw the split and open the initial batches |
+| `DELETE` | `/api/v1/projects/{project_id}/dataset-layout` | Discard the preparation and its import |
+
+`dataset_layout` and `acquisition_strategy` are chosen at project creation.
+`split` requires `iteration_batch_size`; `initial_training_size` is optional
+and falls back to it. `single_batch` accepts no sizes and only `random`.
+
+Preparing a `split` project draws test from the ordered inventory, validation
+from the remainder, and the first training batch from what is left; each batch
+records the seed and fingerprint of its own draw. Train images not drawn have
+no batch item and form the eligible training pool. Capacity is checked against
+the held-out sets and the first batch only (`409 preparation_incomplete` with
+`insufficient_media`).
+
+Adding or removing a class, changing a class `display_order`, or promoting new
+media resets a prepared draft in the same transaction and records a
+`dataset.reset` audit entry with the reason. Renaming or recolouring a class
+does not. Batches of a prepared draft cannot be started
+(`409 project_not_active`) until activation closes the import review.
+
+## Label import (Phase 4.1)
+
+Owners and managers may seed a prepared draft with existing labels: YOLO
+detection sidecars for detection projects and COCO polygon segmentation for
+segmentation projects. A project holds at most one import.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/v1/projects/{project_id}/annotation-imports` | Open an import from a file manifest |
+| `POST` | `/api/v1/annotation-imports/{import_id}/files/{client_file_id}` | Send one whole file |
+| `POST` | `/api/v1/annotation-imports/{import_id}/validate` | Parse and report |
+| `POST` | `/api/v1/annotation-imports/{import_id}/accept` | Persist the seed documents |
+| `GET` | `/api/v1/annotation-imports/{import_id}` | Status, files, and report |
+| `DELETE` | `/api/v1/annotation-imports/{import_id}` | Discard an import that is not accepted |
+
+Files are capped by `DADA_MAX_IMPORT_FILE_BYTES` (advertised in
+`/capabilities`) and retained verbatim with their digests as provenance. Any
+parse error — unsafe or unmatched path, ambiguous or duplicate image, unknown
+class index, malformed line, out-of-bounds or self-intersecting geometry, or a
+run-length encoded mask — rejects the whole import; it is then discarded and
+started again. Activation reports `label_import` while an import is not
+accepted. Starting a batch copies each seeded image's objects into the draft
+of every assignment on it and keeps the link as provenance; the seed is never
+a submission, vote, or resolution.
+
+## Development data reset
+
+Phase 4.1 changes what activation produces, so development projects created
+earlier must be removed and rebuilt from their source media. No compatibility
+path exists for them. This procedure is for local development databases only
+and must never be run against production.
+
+1. Delete each existing project with `DELETE /api/v1/projects/{project_id}` as
+   its owner or an administrator. This purges its rows and its media tree.
+2. Alternatively, for a throwaway local database, run `make rebuild`, then
+   `make bootstrap-admin`. `make rebuild` deletes the PostgreSQL Compose volume,
+   recreates the local services, and migrates the empty database. It refuses to
+   run unless `DADA_ENVIRONMENT=development`.
+3. Verify that the following returns zero in every column, and that no project
+   directory remains under `DADA_MEDIA_ROOT`:
+
+   ```sql
+   SELECT (SELECT count(*) FROM projects),
+          (SELECT count(*) FROM dataset_splits),
+          (SELECT count(*) FROM annotation_batches),
+          (SELECT count(*) FROM media);
+   ```
+
+4. Recreate the projects through the App from their source folders.
+
+Migration `20260930_0008` (Phase 5) requires every assignment to name its
+annotator. It fails on a database that still holds a single-mode batch started
+before Phase 5, so run this reset before upgrading such a database.
+
+## Image assignments (Phase 5)
+
+Annotation work is a direct, complete-image assignment: one annotator, one
+image. Opening an assignment claims nothing, so every annotator in a consensus
+group works the same image independently. Decisions are recorded in
+[phase_5.md](phases/phase_5.md#decisões).
+
+| Method | Endpoint | Who | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/projects/{project_id}/assignments` | assignee | The caller's own queue, with `purpose`/`state` filters and own counts |
+| `GET` | `/api/v1/projects/{project_id}/assignments/{assignment_id}` | assignee | Image metadata, a signed image URL, and the current objects |
+| `PUT` | `/api/v1/projects/{project_id}/assignments/{assignment_id}/draft` | assignee | Save the draft; `version` must be current |
+| `POST` | `/api/v1/projects/{project_id}/assignments/{assignment_id}/submit` | assignee | Immutable submission; send an `Idempotency-Key` |
+| `GET` | `/api/v1/media/{media_id}/content` | signed link | Image bytes; the signature and expiry are the authorization |
+| `GET` | `/api/v1/projects/{project_id}/batches/{batch_id}/assignments` | owner, manager | Every assignment of a batch, without content |
+| `POST` | `/api/v1/projects/{project_id}/assignments/{assignment_id}/reopen` | owner, manager | Give submitted work back as a new revision |
+| `POST` | `/api/v1/projects/{project_id}/assignments/{assignment_id}/reassign` | owner, manager | Move the image to another annotator |
+| `POST` | `/api/v1/projects/{project_id}/batch-items/{item_id}/cancel` | owner, manager | Return an unresolved training image to the pool |
+
+**Starting a batch.** A single-mode batch deals its images in turn to the
+policy group, or to every owner, manager, and annotator when the group is
+empty. The current all-group consensus assignment behavior is superseded before
+Phase 6 by the [Phase 5.1 cohort and review-assignment revision](phases/phase_5.1.md):
+a consensus batch selects and records an initial cohort for each image.
+
+**Assignment lifecycle.** An assignment is `pending`, then `in_progress` after
+its first draft save, then `submitted`. `reassigned` and `cancelled` are
+terminal. A stale `version` returns `409 version_conflict`. A repeated submit
+returns `409 assignment_already_submitted`, or the original response when it
+reuses its `Idempotency-Key`. Only the assignee may read or write an
+assignment; everyone else gets `403 assignment_not_owned`.
+
+**Validation.** Drafts are checked for structure only. Submissions must also
+meet the task and geometry rules, and a failure returns `422 invalid_document`
+with one `{object_id, code}` per problem. Detection and segmentation may be
+submitted empty; classification needs at least one class.
+
+**Resolution.**
+
+- In single mode the submission becomes version 1 of the image's
+  `resolved_annotations` in the same transaction, and a batch whose every
+  remaining image is resolved moves to `resolved`.
+- In consensus mode the image becomes `awaiting_resolution` once every active
+  assignment has submitted. The [consensus engine](#consensus-engine-phase-6)
+  resolves it.
+
+**Blindness.** Batch routes are a manager view (`manage_annotation_policy`):
+they name the group and count everyone's submissions. Annotators use their own
+queue, which carries no peer information.
+
+**Image links.** Each assignment detail carries a path to
+`/api/v1/media/{media_id}/content`. The path is signed with
+`DADA_JWT_SECRET_KEY` and valid for one hour; a tampered or expired link
+returns `403 invalid_media_url`.
+
+**Acquisition strategy.** `PATCH /api/v1/projects/{project_id}` accepts
+`acquisition_strategy` on `split` projects, and records the change in the
+audit log. A `single_batch` project returns
+`422 acquisition_strategy_not_allowed`.
+
+## Consensus engine (Phase 6)
+
+A consensus image is resolved outside the API process, by three processes:
+
+```
+API ──commit──> outbox event ──relay──> resolution run ──Celery/Redis──> worker
+ ^                                                                          |
+ └──────────── result ingested in a PostgreSQL transaction <────────────────┘
+```
+
+PostgreSQL holds every run, attempt, proposal, and resolution. Redis only
+transports commands, and losing it loses no state: the relay re-sends what was
+not finished.
+
+### Running it locally
+
+```bash
+make infra-up
+make migrate
+make run                              # terminal 1: the API
+make consensus                        # terminal 2: relay and both worker queues
+```
+
+`make consensus` supervises the outbox relay, classification/detection worker,
+and segmentation worker in one process. Press `Ctrl-C` to stop all three.
+Celery's default `prefork` pool does not run on Windows; use `make consensus
+CELERY_POOL=solo` there. With `solo`, the concurrency and per-child memory
+flags have no effect.
+
+Only the workers need the `consensus` extra (numpy, SciPy, OpenCV, pandas,
+crowd-kit, all exactly pinned); `make sync-dev` installs it. The API and the
+relay never import it.
+
+### What the relay does
+
+Every pass (`dada-api consensus-relay --interval 2`) does three things:
+
+1. **Creates runs.** It turns each `consensus.initial_evidence_ready.v1` event
+   into a first-round run.
+2. **Recovers vanished workers.** A run with no result 60 seconds after its
+   hard limit is re-queued. The backoff is 1 minute, then 5 minutes, and a
+   run fails `worker_failed` after 3 attempts.
+3. **Dispatches.** It sends queued runs while respecting the per-project caps:
+   2 standard runs and 1 mask run at a time.
+
+The database decides retries. Each command carries its attempt number, and
+Celery acknowledges early, so a redelivered or duplicate message whose attempt
+is no longer current is ignored.
+
+### Queues and limits
+
+| Queue | Tasks | Hard timeout | Memory | Worker concurrency |
+| --- | --- | --- | --- | --- |
+| `consensus.standard` | classification, detection | `DADA_CONSENSUS_STANDARD_TIMEOUT_SECONDS` (300) | `DADA_CONSENSUS_STANDARD_MEMORY_BYTES` (1 GiB) | 4 |
+| `consensus.mask` | segmentation | `DADA_CONSENSUS_MASK_TIMEOUT_SECONDS` (900) | `DADA_CONSENSUS_MASK_MEMORY_BYTES` (4 GiB) | 1 |
+
+Each run records the limits it ran under:
+
+- **Timeouts.** Cooperative cancellation arrives 30 seconds before the hard
+  limit.
+- **Memory.** It is guarded by three things:
+  - a pre-flight estimate, which fails `resource_limit` before any work starts;
+  - Celery's per-child memory ceiling, which the make targets set;
+  - the worker container's limit.
+
+  There is no `RLIMIT_AS`, because it counts the virtual memory numeric
+  libraries reserve at import.
+
+### Run outcomes
+
+- **Accepted.** A proposal that meets every frozen gate is accepted
+  automatically, in the same transaction that stores it.
+- **Escalated.** Otherwise the failing image or candidate cases go to scoped
+  reviewers, then a second round, then a manager.
+- **Permanent failures.** `invalid_input`, `resolver_output_invalid`,
+  `resolver_unavailable`, and `resource_limit` fail permanently at once, and
+  the image goes to a manager.
+- **Cancelled.** A cancelled run is force-failed 30 seconds after the request
+  when the worker has not stopped.
+
+Owners and managers work the cases through the resolution routes listed in
+`dada-app/docs/api-contract.md` ("Phase 6 implemented shapes"). Those routes
+cover the queue, the evidence, retries, run cancellation, edit leases,
+adjudication, annotator performance, and resolver eligibility.
+
+### Quarantine
+
+Five `resolver_output_invalid` or `resource_limit` failures of one pipeline
+version within ten minutes quarantine it. New runs then fail
+`resolver_unavailable`, and `/capabilities` reports `quarantined`.
+
+```bash
+uv run dada-api resolver-quarantine list
+uv run dada-api resolver-quarantine add two_stage_detection_consensus@1.0.0 \
+  --reason "Wrong boxes on the night set." --by admin
+uv run dada-api resolver-quarantine release two_stage_detection_consensus@1.0.0 \
+  --reason "Fixed in the deployed worker." --by admin
+```
+
+`--by` must name an active administrator. A release runs the pipeline's
+packaged health fixture first: three identical documents must resolve to the
+known answer, identically twice. If the fixture fails, the quarantine stays.
+Both commands write an audit entry.
+
+### Tests
+
+Integration tests call the worker's task body directly, with no broker. They
+install the scripted fake adapter (`dada_api.consensus.fake.ScriptedPipeline`)
+through `dada_api.consensus.pipeline.ADAPTERS`, or run the real pipelines.
+Pure pipeline tests replay the committed golden fixtures under
+`tests/fixtures/consensus/`.
