@@ -1,5 +1,6 @@
 """Application configuration loaded from dotenv and environment variables."""
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -35,6 +36,9 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"
     log_level: str = "INFO"
+    log_file: Path | None = None
+    log_max_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    log_backup_count: int = Field(default=5, ge=0)
     cors_origins: str = "http://localhost:5173"
     database_url: str | None = None
     postgres_host: str = "localhost"
@@ -45,10 +49,13 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     cursor_secret_key: SecretStr | None = Field(default=None, repr=False)
-    supported_image_media_types: str = "image/jpeg,image/png,image/webp"
+    supported_image_media_types: str = (
+        "image/jpeg,image/png,image/webp,image/heic,image/heif"
+    )
     max_file_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     max_project_files: int = Field(default=100_000, gt=0)
     upload_chunk_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    ingestion_workers: int = Field(default=4, ge=1, le=32)
     upload_session_ttl_hours: int = Field(default=24, gt=0)
     max_import_file_bytes: int = Field(default=50 * 1024 * 1024, gt=0)
     media_root: Path = Path("var/media")
@@ -58,6 +65,8 @@ class Settings(BaseSettings):
     consensus_mask_timeout_seconds: int = Field(default=900, ge=60, le=3600)
     consensus_standard_memory_bytes: int = Field(default=1024**3, gt=0)
     consensus_mask_memory_bytes: int = Field(default=4 * 1024**3, gt=0)
+    learning_timeout_seconds: int = Field(default=86_400, ge=60, le=7 * 86_400)
+    assistance_timeout_seconds: int = Field(default=30, ge=1, le=300)
     jwt_secret_key: SecretStr = Field(
         default=SecretStr("change-this-development-secret"),
         repr=False,
@@ -122,15 +131,37 @@ class Settings(BaseSettings):
             return self.cursor_secret_key.get_secret_value()
         return self.jwt_secret_key.get_secret_value()
 
-    @field_validator("media_root", "upload_parts_root")
+    @field_validator("log_level")
     @classmethod
-    def resolve_storage_root(cls, value: Path) -> Path:
-        """Resolve a storage root, treating a relative path as package-relative.
+    def normalize_log_level(cls, value: str) -> str:
+        """Normalize and validate the Python logging level."""
+        normalized = value.strip().upper()
+        if normalized not in logging.getLevelNamesMapping():
+            raise ValueError("log_level must be a valid Python logging level")
+        return normalized
+
+    @field_validator("media_root", "upload_parts_root", "log_file")
+    @classmethod
+    def resolve_local_path(cls, value: Path | None) -> Path | None:
+        """Resolve local paths relative to the API package root.
+
+        GNU Make preserves quotes when it includes a dotenv file, while dotenv
+        parsers treat them as syntax. Accept a matching outer quote pair so a
+        value exported by ``make`` resolves to the same path as a value loaded
+        directly from ``.env``.
 
         Resolving is unconditional so that the containment check guarding every
         storage path compares two paths in the same canonical form.
         """
-        return (value if value.is_absolute() else PACKAGE_ROOT / value).resolve()
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {'"', "'"}:
+            raw = raw[1:-1]
+        normalized = Path(raw)
+        return (
+            normalized if normalized.is_absolute() else PACKAGE_ROOT / normalized
+        ).resolve()
 
     @field_validator("refresh_cookie_samesite")
     @classmethod

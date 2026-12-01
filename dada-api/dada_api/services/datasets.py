@@ -184,6 +184,13 @@ async def prepare(session: AsyncSession, actor: User, project: Project) -> Proje
         ApiError: 409 when the project is not a draft, is already prepared, or
             fails a preparation prerequisite.
     """
+    # Serialize the inventory snapshot with background media publication.
+    locked = await session.get(
+        Project, project.id, with_for_update=True, populate_existing=True
+    )
+    if locked is None:
+        raise ApiError(404, "not_found", "The project does not exist.")
+    project = locked
     _require_draft(project)
     if project.dataset_prepared_at is not None:
         raise ApiError(
@@ -275,7 +282,7 @@ async def _prepare_split(
 
 async def reset_prepared(
     session: AsyncSession,
-    actor: User,
+    actor: User | None,
     project: Project,
     reason: str,
 ) -> None:
@@ -318,7 +325,7 @@ async def reset_prepared(
 
 async def reset_if_prepared(
     session: AsyncSession,
-    actor: User,
+    actor: User | None,
     project: Project,
     reason: str,
 ) -> None:
@@ -356,9 +363,11 @@ async def eligible_training_pool(
     """Return the train-split media a later training batch may select.
 
     A train image leaves the pool while a live training batch holds it and for
-    good once its item is resolved. A cancelled item, or one left unresolved in
-    a closed or failed batch, returns its image to the pool. Validation and
-    test media are never in it because they are not in the train split.
+    good once it is resolved as a whole image. An image whose object targets
+    alone were resolved stays in the pool, because its other objects may still
+    be queried (D16). A cancelled item, or one left unresolved in a closed or
+    failed batch, returns its image to the pool. Validation and test media are
+    never in it because they are not in the train split.
 
     Args:
         session: Active database session.
@@ -374,10 +383,15 @@ async def eligible_training_pool(
             AnnotationBatch.project_id == project.id,
             AnnotationBatch.purpose.in_(TRAINING_PURPOSES),
             or_(
-                BatchItem.status == ItemStatus.resolved,
+                and_(
+                    BatchItem.status == ItemStatus.resolved,
+                    BatchItem.target_key.is_(None),
+                ),
                 and_(
                     AnnotationBatch.status.not_in(FINISHED_BATCH_STATUSES),
-                    BatchItem.status != ItemStatus.cancelled,
+                    BatchItem.status.not_in(
+                        (ItemStatus.cancelled, ItemStatus.resolved)
+                    ),
                 ),
             ),
         )
