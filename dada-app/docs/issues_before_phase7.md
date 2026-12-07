@@ -126,6 +126,13 @@ suite (230 tests), lint, and the production build. The check in the two latest
 Chrome and Firefox releases is pending the test machine. Owner: DADA App
 maintainers. Completed: 2026-11-24.
 
+Regression fixed 2026-12-01. A long Objects list could stretch the shared
+workspace row below the viewport. The canvas then centred the image in that
+oversized row and recentered it on each object count change. The workspace
+row now fits the available height, and the Objects list scrolls within its
+panel. Verified in a headless Chrome layout reproduction with 94 objects
+and after removing and adding one object.
+
 ## I7-05
 
 If a user session has timed-out and the user starts getting 401 unauthorized responses, redirect to the login page again.

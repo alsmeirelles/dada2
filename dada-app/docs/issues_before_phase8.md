@@ -17,3 +17,5 @@ Record each resolution with its root cause, affected surface, remediation, verif
 The right side panel that displays objects in an image should be scrollable to let the users see all objects annotated in
 that image.
 
+**Resolution record**: fixed as a side effect of issue I7-04.
+
