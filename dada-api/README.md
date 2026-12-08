@@ -6,7 +6,8 @@ contract.
 
 The service includes the FastAPI application foundation, PostgreSQL/Alembic
 persistence, Redis connectivity, identity and project authorization, dataset
-ingestion, annotation batches, and the consensus-resolution engine.
+ingestion, annotation batches, the consensus-resolution engine, and the
+acquisition loop.
 
 See:
 
@@ -14,26 +15,28 @@ See:
 - [Development and local operation](docs/development.md)
 - [App/API contract](../dada-app/docs/api-contract.md)
 
-Quick start:
+Copy `.env.example` to `.env` and configure the local credentials. Then run:
 
 ```bash
-cp .env.example .env
-make sync-dev
-make infra-up
-make migrate
-make bootstrap-admin
+make dev
 ```
 
-Then run:
+The target installs dependencies, starts PostgreSQL and Redis and applies
+migrations before starting the API, relay, and workers. Press `Ctrl-C` to
+stop the API and workers. Run `make infra-down` to stop PostgreSQL and Redis.
+Use `make dev CELERY_POOL=solo` if your platform requires Celery's solo pool.
 
-```bash
-make run                              # terminal 1: the API
-make consensus                        # terminal 2: relay and both worker queues
-```
+Run the ingestion worker alongside the API wherever image uploads are enabled.
+It uses the same PostgreSQL database and must have access to the same upload
+parts and media directories. Apply `make migrate` before starting either
+process. Verification resumes from database checkpoints after a worker restart.
+`DADA_INGESTION_WORKERS` sets the number of image worker processes and defaults
+to 4. Run the worker under a process supervisor in production.
 
-The consensus target supervises the outbox relay plus the standard and mask
-worker queues; press `Ctrl-C` to stop all three. On Windows, use `make
-consensus CELERY_POOL=solo`.
+The upload completion endpoint returns HTTP 202 when verification is queued.
+Poll `GET /api/v1/uploads/{upload_id}/progress` for counts and the final status.
+
+The individual service targets are listed by `make help`.
 
 To discard an incompatible local development database and migrate a fresh one,
 run `make rebuild`, then rerun `make bootstrap-admin`. The rebuild command

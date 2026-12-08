@@ -1,9 +1,11 @@
 """Manifest validation, resumable chunk intake, and promotion into media."""
 
+import asyncio
 import hashlib
 import logging
 import unicodedata
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from PIL import Image
 from sqlalchemy import func, select
@@ -23,7 +25,7 @@ from dada_api.models.upload import (
 )
 from dada_api.models.user import User
 from dada_api.schemas.upload import UploadSessionCreate
-from dada_api.services import datasets, storage
+from dada_api.services import renditions, storage
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +263,8 @@ async def store_chunk(
             fails or the upload exceeds the declared size.
     """
     _ensure_active(upload)
+    if upload.status == UploadStatus.processing:
+        raise ApiError(409, "upload_processing", "The upload is being verified.")
     if item.disposition == UploadDisposition.rejected:
         raise ApiError(
             409,
@@ -320,35 +324,26 @@ async def complete_session(
     actor: User,
     upload: UploadSession,
 ) -> UploadSession:
-    """Verify every uploaded file and promote it into the project's media.
-
-    Repeating the call on a completed session returns it unchanged. New media
-    changes the inventory a prepared draft was drawn from, so it resets that
-    preparation in the same transaction.
-
-    Args:
-        session: Active database session.
-        actor: User completing the session.
-        upload: Session being completed.
-
-    Returns:
-        The session in its final state.
-
-    Raises:
-        ApiError: 409 when a required file is still incomplete; 422 when a
-            file fails verification.
-    """
-    if upload.status == UploadStatus.completed:
+    """Queue a complete manifest for durable verification."""
+    upload_id = upload.id
+    # Serialize queueing with project deletion.
+    await session.get(Project, upload.project_id, with_for_update=True)
+    upload = await lock_upload(session, upload_id)
+    if upload.status in (UploadStatus.completed, UploadStatus.failed):
+        return upload
+    if upload.status == UploadStatus.processing and upload.total_files is not None:
         return upload
 
     _ensure_active(upload)
-    items = await list_items(session, upload)
-    outstanding = [
-        item.client_file_id
-        for item in items
-        if item.disposition == UploadDisposition.upload_required
-        and item.received_bytes < item.size_bytes
-    ]
+    outstanding = list(
+        await session.scalars(
+            select(UploadItem.client_file_id).where(
+                UploadItem.session_id == upload_id,
+                UploadItem.disposition == UploadDisposition.upload_required,
+                UploadItem.received_bytes < UploadItem.size_bytes,
+            )
+        )
+    )
     if outstanding:
         raise ApiError(
             409,
@@ -357,76 +352,77 @@ async def complete_session(
             details={"pending": outstanding},
         )
 
+    upload.total_files = await session.scalar(
+        select(func.count())
+        .select_from(UploadItem)
+        .where(
+            UploadItem.session_id == upload_id,
+            UploadItem.disposition != UploadDisposition.rejected,
+        )
+    )
+    upload.verified_files = 0
     upload.status = UploadStatus.processing
+    upload.processing_actor_id = actor.id
     await session.commit()
-
-    try:
-        added_media = False
-        for item in items:
-            if item.disposition == UploadDisposition.rejected:
-                continue
-            content = await _content_object_for(session, upload, item)
-            if await _ensure_media(session, upload, content, item.relative_path):
-                added_media = True
-        if added_media:
-            project = await session.get(Project, upload.project_id)
-            await datasets.reset_if_prepared(session, actor, project, "media_changed")
-    except ApiError as error:
-        await session.rollback()
-        upload.status = UploadStatus.failed
-        upload.error = {"code": error.code, "message": error.message}
-        await session.commit()
-        raise
-
-    upload.status = UploadStatus.completed
-    await session.commit()
-    _purge_parts(upload.id)
-    await session.refresh(upload)
     return upload
 
 
-async def _content_object_for(
-    session: AsyncSession,
-    upload: UploadSession,
-    item: UploadItem,
-) -> ContentObject:
-    """Return the project's content object for an item, promoting it if new."""
-    existing = await session.scalar(
-        select(ContentObject).where(
-            ContentObject.project_id == upload.project_id,
-            ContentObject.sha256 == item.sha256,
-            ContentObject.size_bytes == item.size_bytes,
-        )
+async def lock_upload(session: AsyncSession, upload_id: str) -> UploadSession:
+    """Read the current session state under a write lock."""
+    upload = await session.get(
+        UploadSession, upload_id, with_for_update=True, populate_existing=True
     )
-    if existing is not None:
-        return existing
+    if upload is None:
+        raise ApiError(404, "not_found", "The upload session does not exist.")
+    return upload
 
-    _verify_part(upload, item)
-    width, height = _read_dimensions(upload, item)
-    storage_key = storage.media_storage_key(upload.project_id, item.sha256)
-    storage.promote_part(upload.id, item.id, storage_key)
 
-    content = ContentObject(
-        project_id=upload.project_id,
-        sha256=item.sha256,
-        size_bytes=item.size_bytes,
-        media_type=item.media_type,
-        width=width,
-        height=height,
-        storage_key=storage_key,
+def project_work_key(project_id: str) -> int:
+    """Give the worker and delete operations a shared project lock key."""
+    digest = hashlib.blake2b(project_id.encode(), digest_size=8).digest()
+    return -1 - (int.from_bytes(digest) >> 1)
+
+
+async def lock_project_storage(session: AsyncSession, project_id: str) -> None:
+    """Prevent deletion while a worker is writing this project's files."""
+    locked = await session.scalar(
+        select(func.pg_try_advisory_xact_lock(project_work_key(project_id)))
     )
-    session.add(content)
-    await session.flush()
-    return content
+    if not locked:
+        raise ApiError(409, "upload_processing", "The upload is being verified.")
 
 
-def _verify_part(upload: UploadSession, item: UploadItem) -> None:
-    """Raise when stored bytes do not match the digest the client declared."""
+def verify_and_promote(
+    upload: UploadSession, item: UploadItem, storage_key: str
+) -> tuple[int, int]:
+    part = storage.part_path(upload.id, item.id)
+    has_part = part.is_file()
+    # A stopped verification can leave promoted bytes ahead of the DB commit.
+    source = part if has_part else storage.media_path(storage_key)
+    try:
+        _verify_part(source, item)
+    except FileNotFoundError as error:
+        raise ApiError(
+            422,
+            "upload_file_missing",
+            "The stored upload file is missing.",
+            details={"client_file_id": item.client_file_id},
+        ) from error
+    dimensions = _inspect(source, upload, item)
+    if has_part:
+        storage.promote_part(upload.id, item.id, storage_key)
+    return dimensions
+
+
+def _verify_part(source: Path, item: UploadItem) -> None:
+    """Verify the stored bytes against the size and digest in the manifest."""
     digest = hashlib.sha256()
-    with storage.open_part(upload.id, item.id) as handle:
+    size = 0
+    with source.open("rb") as handle:
         for block in iter(lambda: handle.read(READ_BLOCK_BYTES), b""):
             digest.update(block)
-    if digest.hexdigest() != item.sha256:
+            size += len(block)
+    if size != item.size_bytes or digest.hexdigest() != item.sha256:
         raise ApiError(
             422,
             "checksum_mismatch",
@@ -435,52 +431,60 @@ def _verify_part(upload: UploadSession, item: UploadItem) -> None:
         )
 
 
-def _read_dimensions(upload: UploadSession, item: UploadItem) -> tuple[int, int]:
-    """Return an image's original pixel dimensions.
+def _invalid_image(item: UploadItem) -> ApiError:
+    """Return the error refusing a file that is not the image it claims to be."""
+    return ApiError(
+        422,
+        "invalid_image",
+        "The file could not be read as an image.",
+        details={"client_file_id": item.client_file_id},
+    )
 
-    Geometry is persisted in original-image coordinates in later phases, so the
-    dimensions recorded here are what makes those annotations meaningful.
+
+def _inspect(source: Path, upload: UploadSession, item: UploadItem) -> tuple[int, int]:
+    """Return a verified image's canonical dimensions.
+
+    An HEIC/HEIF source must decode as HEIF and any other declared type must
+    not. A HEIF source is decoded and its lossless WebP
+    rendition is written before the source can be promoted, so no usable
+    media exists without its rendition (P7-06). The rendition's dimensions are
+    the canonical pixel plane.
+
+    Raises:
+        ApiError: 422 ``invalid_image`` when the bytes are not the declared
+            kind of image or fail to decode, and ``image_conversion_failed``
+            when a decoded HEIF image cannot be written as the rendition.
     """
     try:
-        with storage.open_part(upload.id, item.id) as handle:
-            with Image.open(handle) as image:
-                return image.width, image.height
-    except OSError as error:
+        with Image.open(source) as image:
+            heif = image.format == renditions.HEIF_FORMAT
+            if heif != (item.media_type in storage.HEIF_MEDIA_TYPES):
+                raise _invalid_image(item)
+            if not heif:
+                return image.size
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise _invalid_image(item) from error
+
+    key = storage.rendition_storage_key(upload.project_id, item.sha256)
+    written: list[tuple[int, int]] = []
+    try:
+        storage.write_media(
+            key,
+            lambda path: written.append(renditions.write_rendition(source, path)),
+        )
+    except renditions.ConversionError as error:
         raise ApiError(
             422,
-            "invalid_image",
-            "The file could not be read as an image.",
+            "image_conversion_failed",
+            "The image could not be converted for display.",
             details={"client_file_id": item.client_file_id},
         ) from error
-
-
-async def _ensure_media(
-    session: AsyncSession,
-    upload: UploadSession,
-    content: ContentObject,
-    relative_path: str,
-) -> bool:
-    """Record the content's appearance at a path unless it is already recorded.
-
-    Returns:
-        True when a new media row was added.
-    """
-    existing = await session.scalar(
-        select(Media).where(
-            Media.project_id == upload.project_id,
-            Media.relative_path == relative_path,
-        )
-    )
-    if existing is not None:
-        return False
-    session.add(
-        Media(
-            project_id=upload.project_id,
-            content_object_id=content.id,
-            relative_path=relative_path,
-        )
-    )
-    return True
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise _invalid_image(item) from error
+    if written:
+        return written[0]
+    with Image.open(storage.media_path(key)) as rendition:
+        return rendition.size
 
 
 async def cancel_session(session: AsyncSession, upload: UploadSession) -> None:
@@ -493,18 +497,22 @@ async def cancel_session(session: AsyncSession, upload: UploadSession) -> None:
     Raises:
         ApiError: 409 when the session already completed.
     """
+    upload = await lock_upload(session, upload.id)
     if upload.status == UploadStatus.completed:
         raise ApiError(
             409, "upload_not_active", "A completed session cannot be cancelled."
         )
 
+    if upload.status == UploadStatus.processing:
+        await lock_project_storage(session, upload.project_id)
+
     upload_id = upload.id
     await session.delete(upload)
     await session.commit()
-    _purge_parts(upload_id)
+    await asyncio.to_thread(purge_parts, upload_id)
 
 
-def _purge_parts(upload_id: str) -> None:
+def purge_parts(upload_id: str) -> None:
     """Remove a session's temporary parts, logging a failure without raising.
 
     The database change is already committed by the time this runs. Turning a

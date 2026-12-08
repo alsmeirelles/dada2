@@ -79,19 +79,15 @@ minimum, replace `DADA_JWT_SECRET_KEY` and
 DADA_REFRESH_COOKIE_SECURE=false
 ```
 
-Then install dependencies, start PostgreSQL and Redis, migrate the database,
-create the initial administrator, and start the API:
+Start the local API stack:
 
 ```bash
-make sync-dev
-make infra-up
-make migrate
-make bootstrap-admin
-make run
+make dev
 ```
 
-Keep `make run` running. It serves the API at
-<http://localhost:8000>. Verify the baseline in another terminal or browser:
+`make dev` installs dependencies, starts PostgreSQL and Redis, applies
+migrations, bootstraps the administrator, and runs the API and its workers.
+Keep it running while using the App. Verify the API in another terminal:
 
 ```bash
 curl http://localhost:8000/health

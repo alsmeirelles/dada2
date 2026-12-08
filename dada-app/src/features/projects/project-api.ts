@@ -2,6 +2,7 @@ import { apiRequest } from '../../api/client'
 import { config } from '../../config/env'
 import { prepareDataset } from './dataset-api'
 import { sha256Hex, type LocalImage } from './ingest'
+import { learningBody } from './learning-settings'
 import {
   confirmProjectCreated,
   loadSetup,
@@ -25,6 +26,8 @@ import type {
 type UploadDisposition = 'upload_required' | 'already_present' | 'rejected'
 type UploadItem = {
   client_file_id: string
+  relative_path: string
+  sha256: string
   disposition: UploadDisposition
   reason: string | null
   received_bytes: number
@@ -38,6 +41,15 @@ type UploadSession = {
   error: { message?: string } | null
 }
 
+type UploadProgress = Pick<UploadSession, 'status' | 'error'> & {
+  verified_files: number | null
+  total_files: number | null
+}
+
+export function getUploadProgress(uploadId: string, token: string) {
+  return apiRequest<UploadProgress>(`/api/v1/uploads/${uploadId}/progress`, { token })
+}
+
 type UploadChunk = Pick<UploadItem, 'client_file_id' | 'received_bytes' | 'size_bytes'>
 
 export type ProjectMember = {
@@ -47,15 +59,49 @@ export type ProjectMember = {
   role: string
 }
 
+export type EligibleAnnotator = {
+  id: string
+  username: string
+  display_name: string
+}
+
 export async function listProjects(token: string): Promise<Page<Project>> {
   return apiRequest('/api/v1/projects', { token })
+}
+
+export async function listEligibleAnnotators(token: string): Promise<EligibleAnnotator[]> {
+  const users: EligibleAnnotator[] = []
+  let cursor: string | null = null
+  do {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+    const page: Page<EligibleAnnotator> = await apiRequest(
+      `/api/v1/users/eligible-annotators${query}`,
+      { token },
+    )
+    users.push(...page.items)
+    cursor = page.next_cursor
+  } while (cursor)
+  return users
 }
 
 export function getProject(projectId: string, token: string) {
   return apiRequest<Project>(`/api/v1/projects/${projectId}`, { token })
 }
 
-export function updateProject(projectId: string, body: { name?: string; description?: string | null; acquisition_strategy?: AcquisitionStrategy; version: number }, token: string) {
+export type ProjectUpdate = {
+  name?: string
+  description?: string | null
+  acquisition_strategy?: AcquisitionStrategy
+  max_acquisition_iterations?: number
+  learning_solution?: string | null
+  learning_configuration?: Record<string, unknown> | null
+  evaluation_metric?: string | null
+  evaluation_interval?: number | null
+  metric_target?: number | null
+  version: number
+}
+
+export function updateProject(projectId: string, body: ProjectUpdate, token: string) {
   return apiRequest<Project>(`/api/v1/projects/${projectId}`, { method: 'PATCH', token, headers: idempotencyHeaders(), body })
 }
 
@@ -233,6 +279,8 @@ export function buildProjectCreateBody(draft: ProjectDraft) {
       draft.validationSetUnit,
     ),
     iteration_batch_size: draft.iterationBatchSize,
+    max_acquisition_iterations: draft.maxAcquisitionIterations,
+    ...(draft.acquisitionStrategy === 'active_learning' && draft.learning ? learningBody(draft.learning) : {}),
   }
 }
 
@@ -275,7 +323,8 @@ export async function createProjectWithDataset(
   const pending = (target: SetupStage) => stageIndex(stage) < stageIndex(target)
   const complete = (target: SetupStage) => {
     stage = target
-    saveSetup({ projectId: project.id, stage })
+    const saved = loadSetup()
+    saveSetup({ ...(saved?.projectId === project.id ? saved : {}), projectId: project.id, stage })
   }
 
   if (pending('classes')) {
@@ -345,24 +394,32 @@ export async function createProjectWithDataset(
   currentSnapshot = loadSetup()
   saveSetup({ projectId: project.id, stage, uploadId: upload.id, keys: currentSnapshot?.keys })
 
-  const required = upload.items.filter((item) => item.disposition === 'upload_required')
+  const required = upload.items.filter((item) =>
+    item.disposition === 'upload_required' && item.received_bytes < item.size_bytes,
+  )
   const rejected = upload.items.filter((item) => item.disposition === 'rejected')
   if (rejected.length) throw new Error(`${rejected.length} image(s) were rejected by the API.`)
 
+  const selected = new Map(images.map((image) => [image.clientFileId, image]))
+  const selectedByPath = new Map(images.map((image) => [image.relativePath, image]))
   for (const [fileIndex, item] of required.entries()) {
-    const image = images.find((candidate) => candidate.clientFileId === item.client_file_id)
-    if (!image) throw new Error('The API requested an unknown local image.')
-    await uploadFile(upload.id, image, item.received_bytes, token, (fraction) => {
+    const image = selected.get(item.client_file_id) ?? selectedByPath.get(item.relative_path)
+    if (!image || image.sha256 !== item.sha256 || image.sizeBytes !== item.size_bytes) {
+      throw new Error(`Select the original image again to resume uploading ${item.relative_path}.`)
+    }
+    await uploadFile(upload.id, item.client_file_id, image, item.received_bytes, token, (fraction) => {
       const overall = (fileIndex + fraction) / Math.max(required.length, 1)
       onProgress(15 + Math.round(overall * 78), `Uploading ${image.relativePath}…`)
     })
   }
 
-  onProgress(94, 'Verifying dataset…')
-  await apiRequest(`/api/v1/uploads/${upload.id}/complete`, {
-    method: 'POST', token, headers: { 'Idempotency-Key': setupKey(loadSetup(), 'complete') }, body: {},
-  })
-  await waitForUploadProcessing(upload.id, token, (message) => onProgress(96, message))
+  if (upload.status !== 'completed') {
+    onProgress(94, 'Queuing image verification…')
+    await apiRequest<UploadProgress>(`/api/v1/uploads/${upload.id}/complete`, {
+      method: 'POST', token, body: {},
+    })
+    await waitForUploadProcessing(upload.id, token, onProgress)
+  }
   complete('uploaded')
 
   onProgress(98, 'Preparing dataset…')
@@ -377,23 +434,32 @@ export async function createProjectWithDataset(
 async function waitForUploadProcessing(
   uploadId: string,
   token: string,
-  onProgress: (message: string) => void,
+  onProgress: (progress: number, message: string) => void,
 ) {
-  const deadline = Date.now() + 10 * 60_000
-  while (Date.now() < deadline) {
-    const upload = await apiRequest<UploadSession>(`/api/v1/uploads/${uploadId}`, { token })
+  // A large folder can take longer than a browser session. The job finishes independently.
+  while (true) {
+    const upload = await getUploadProgress(uploadId, token)
     if (upload.status === 'completed') return
     if (upload.status === 'failed') {
       throw new Error(upload.error?.message ?? 'The API could not process the dataset.')
     }
-    onProgress('Processing images on the API…')
+    const verified = upload.verified_files ?? 0
+    const total = upload.total_files ?? 0
+    if (verified === total) {
+      onProgress(97, 'Registering verified images…')
+    } else {
+      onProgress(
+        94 + Math.floor(3 * verified / total),
+        `Verified ${verified.toLocaleString()} of ${total.toLocaleString()} images…`,
+      )
+    }
     await delay(1_500)
   }
-  throw new Error('Dataset processing is still running. The project remains available as a draft.')
 }
 
 async function uploadFile(
   uploadId: string,
+  clientFileId: string,
   image: LocalImage,
   acceptedBytes: number,
   token: string,
@@ -406,7 +472,7 @@ async function uploadFile(
     const end = offset + chunk.size
     const checksum = await sha256Hex(chunk)
     const acknowledgement = await apiRequest<UploadChunk>(
-      `/api/v1/uploads/${uploadId}/files/${encodeURIComponent(image.clientFileId)}`,
+      `/api/v1/uploads/${uploadId}/files/${encodeURIComponent(clientFileId)}`,
       {
         method: 'PUT', token, rawBody: chunk,
         headers: {
