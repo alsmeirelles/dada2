@@ -1,0 +1,107 @@
+name: dada-server
+
+x-dada: &dada
+  build: .
+  image: dada-api:server
+  env_file: .env
+  environment:
+    DADA_DATABASE_URL: postgresql+asyncpg://${DADA_POSTGRES_USER:-dada}:${DADA_POSTGRES_PASSWORD:?set DADA_POSTGRES_PASSWORD in .env}@postgres:5432/${DADA_POSTGRES_DB:-dada}
+    DADA_REDIS_URL: redis://redis:6379/0
+    DADA_MEDIA_ROOT: /data/media
+    DADA_UPLOAD_PARTS_ROOT: /data/upload-parts
+    HF_HOME: /cache/huggingface
+    TORCH_HOME: /cache/torch
+    YOLO_CONFIG_DIR: /cache/ultralytics
+  volumes:
+    - dada-data:/data
+    - dada-cache:/cache
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${DADA_GPU:-0}"]
+            capabilities: [gpu]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${DADA_POSTGRES_DB:-dada}
+      POSTGRES_USER: ${DADA_POSTGRES_USER:-dada}
+      POSTGRES_PASSWORD: ${DADA_POSTGRES_PASSWORD:?set DADA_POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *dada
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api:
+    <<: *dada
+    command: ["uvicorn", "dada_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${DADA_API_HOST_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  relay:
+    <<: *dada
+    command: ["dada-api", "consensus-relay"]
+
+  worker-ingestion:
+    <<: *dada
+    command: ["dada-api", "ingestion-worker"]
+
+  worker-standard:
+    <<: *dada
+    command: ["sh", "-c", "exec celery -A dada_api.workers.celery_app worker -Q consensus.standard -n standard@%h -c 4 --max-memory-per-child $$(( $${DADA_CONSENSUS_STANDARD_MEMORY_BYTES:-1073741824} / 1024 ))"]
+
+  worker-mask:
+    <<: *dada
+    command: ["sh", "-c", "exec celery -A dada_api.workers.celery_app worker -Q consensus.mask -n mask@%h -c 1 --max-memory-per-child $$(( $${DADA_CONSENSUS_MASK_MEMORY_BYTES:-4294967296} / 1024 ))"]
+
+  worker-learning:
+    <<: [*dada, *gpu]
+    command: ["celery", "-A", "dada_api.workers.celery_app", "worker", "-Q", "learning", "-n", "learning@%h", "-c", "1", "--pool", "solo"]
+    shm_size: 8gb
+
+  worker-assistance:
+    <<: [*dada, *gpu]
+    command: ["celery", "-A", "dada_api.workers.celery_app", "worker", "-Q", "assistance", "-n", "assistance@%h", "-c", "1"]
+
+volumes:
+  postgres-data:
+  dada-data:
+  dada-cache:
