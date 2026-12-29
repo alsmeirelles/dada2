@@ -7,10 +7,7 @@ Record each resolution with its root cause, affected surface, remediation, verif
 | ID | Issue | Required documented outcome | Status |
 | --- | --- | --- | --- |
 | `I8-01` | Object list per image not scrolling | The user should be able to scroll down the object list of an image | **RESOLVED** |
-| `I7-02` | Annotation settings: class strategy availability | Present concise, actionable availability guidance without internal IDs or raw evidence diagnostics | **RESOLVED** |
-| `I7-03` | `dada-api` quote-named directory replication | Identify and remove the configuration/command path that creates the spurious directory hierarchy; verify `make infra-up` no longer creates it | **RESOLVED** |
-| `I7-04` | `dada-app` image position in annotation canvas | images should be displayed in the center of the canvas | **RESOLVED** |
-| `I7-05` | `dada-app` Unauthorized requests | If user session has expired or anauthorized responses arrive, go to login | **RESOLVED** |
+| `I8-02` | Annotation batches: alignment | Image assignments should display all elements within its board | **PENDING** |
 
 ## I8-01
 
@@ -18,4 +15,11 @@ The right side panel that displays objects in an image should be scrollable to l
 that image.
 
 **Resolution record**: fixed as a side effect of issue I7-04.
+
+## I8-02
+
+In a project's "Annotation batches", in the dashboard that tracks the "First training annotations", if the "Assignments"
+dropdown is expanded, the "Actions" column and other board elements overflow to the right and get cut by the neighboring 
+"Validation annotations" board. All elements within a board should be contained by it, without overflowing or mangling its 
+contents.
 
