@@ -23,8 +23,8 @@ help:
 	  'sync             Install locked runtime dependencies.' \
 	  'sync-dev         Install locked runtime, development, and consensus dependencies.' \
 	  'infra-up         Start PostgreSQL and Redis and wait for health.' \
-	  'infra-down       Stop local infrastructure without deleting volumes.' \
-	  'rebuild          Delete the local database volume, recreate it, and migrate.' \
+	  'infra-down       Stop local infrastructure and keep its data.' \
+	  'rebuild          Reset the local database and Redis, then migrate.' \
 	  'migrate          Upgrade the database explicitly to the migration head.' \
 	  'migration-check  Fail if ORM metadata differs from migration head.' \
 	  'bootstrap-admin  Create the initial administrator. Safe to rerun.' \
@@ -61,8 +61,9 @@ rebuild:
 		printf '%s\n' 'Refusing to rebuild: DADA_ENVIRONMENT must be development.' >&2; \
 		exit 1; \
 	fi
-	docker compose down --volumes
 	$(MAKE) infra-up
+	docker compose exec -T postgres sh -ec 'dropdb --force --if-exists -U "$$POSTGRES_USER" "$$POSTGRES_DB"; createdb -U "$$POSTGRES_USER" "$$POSTGRES_DB"'
+	docker compose exec -T redis redis-cli FLUSHALL SYNC
 	$(MAKE) migrate
 
 .PHONY: migrate migration-check

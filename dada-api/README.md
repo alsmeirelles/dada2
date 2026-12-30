@@ -40,8 +40,8 @@ The individual service targets are listed by `make help`.
 
 To discard an incompatible local development database and migrate a fresh one,
 run `make rebuild`, then rerun `make bootstrap-admin`. The rebuild command
-deletes the local PostgreSQL Compose volume and refuses to run unless
-`DADA_ENVIRONMENT=development`.
+drops and recreates the local PostgreSQL database, clears local Redis, and
+refuses to run unless `DADA_ENVIRONMENT=development`.
 
 The default API URL is `http://localhost:8000`; liveness and readiness are
 available at `/health` and `/ready`.
@@ -61,31 +61,27 @@ whose driver supports CUDA 12.4 at most.
 which the prefork pool forbids. The relay still fails a run that exceeds
 `DADA_LEARNING_TIMEOUT_SECONDS`.
 
-The versions tied to the GPU are the arguments at the top of the `Dockerfile`.
-Change them together:
-
-| Argument | Default |
-| --- | --- |
-| `BASE_IMAGE` | `nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04` |
-| `PYTHON_VERSION` | `3.11` |
-| `TORCH_INDEX` | `https://download.pytorch.org/whl/cu124` |
-| `TORCH_VERSION` | `2.6.0` |
-| `TORCHVISION_VERSION` | `0.21.0` |
-
-Every other package comes from `uv.lock`.
-
-Copy `.env.example` to `.env`. The Compose file sets the database URL, the Redis
-URL, and the storage roots itself. Review these values:
+Copy `.env.example` to `.env` for a fresh deployment. For an existing deployment,
+merge the new settings into the existing file and keep its credentials. Compose
+reads image versions, published ports, host storage paths, and build arguments
+from this file. Containers connect to `postgres` and `redis` on the Compose
+network. Host tools use the host addresses and published ports from `.env`.
 
 | Variable | Server value |
 | --- | --- |
-| `DADA_POSTGRES_PASSWORD` | Letters and digits only, since it is part of the database URL (`openssl rand -hex 24`) |
-| `DADA_JWT_SECRET_KEY` | A new secret (`openssl rand -hex 32`) |
-| `DADA_REFRESH_COOKIE_SECURE` | `false` while the API is served over plain HTTP |
-| `DADA_CORS_ORIGINS` | The App origin |
-| `DADA_ENVIRONMENT` | `development` also lists the deterministic solution, which runs the acquisition loop without a model |
-| `DADA_GPU` | GPU index for the learning and assistance workers; defaults to `0` |
-| `DADA_API_HOST_PORT` | Host port of the API; defaults to `8000` |
+| `DADA_POSTGRES_USER`, `DADA_POSTGRES_PASSWORD`, `DADA_POSTGRES_DB` | Credentials and database name shared by PostgreSQL and its clients. Use the existing credentials when moving an initialized cluster. |
+| `DADA_JWT_SECRET_KEY` | Set a fresh secret for a new deployment. |
+| `DADA_REFRESH_COOKIE_SECURE` | Set to `false` while the API is served over plain HTTP. |
+| `DADA_CORS_ORIGINS` | The App origin. |
+| `DADA_ENVIRONMENT` | `development` also lists the deterministic solution, which runs the acquisition loop without a model. |
+| `DADA_GPU` | GPU index for the learning and assistance workers. |
+| `DADA_API_PORT` | Published host port. If upgrading, move any previous `DADA_API_HOST_PORT` value here. |
+| `DADA_BASE_IMAGE`, `DADA_TORCH_INDEX`, `DADA_TORCH_VERSION`, `DADA_TORCHVISION_VERSION` | Update together when changing CUDA versions. |
+| `DADA_PYTHON_VERSION` | Python version used for the server image. |
+
+Other Python package versions come from `uv.lock`. Compose passes build
+arguments to the Dockerfile and injects runtime credentials when starting
+containers.
 
 | Task | Command |
 | --- | --- |
@@ -95,15 +91,29 @@ URL, and the storage roots itself. Review these values:
 | Logs of one service | `docker compose -f compose.server.yaml logs -f worker-learning` |
 | Stop, keeping the data | `docker compose -f compose.server.yaml down` |
 
-The database, the media, and the downloaded starting models live in the
-`postgres-data`, `dada-data`, and `dada-cache` volumes. The starting models are
-downloaded on first use.
+PostgreSQL and Redis use host bind mounts. The local project uses
+`DADA_LOCAL_POSTGRES_DATA_DIR` and `DADA_LOCAL_REDIS_DATA_DIR`. The server uses
+`DADA_SERVER_POSTGRES_DATA_DIR` and `DADA_SERVER_REDIS_DATA_DIR`. Redis persists
+its queue and result data with the append-only file. Server API and worker
+containers share the host folders set by `DADA_MEDIA_ROOT`,
+`DADA_UPLOAD_PARTS_ROOT`, and `DADA_CACHE_DIR`. The starting models are
+downloaded on first use. Keep media and upload parts in separate trees.
+
+Before switching an existing installation, stop the previous stack and keep its
+volumes. For a same-major PostgreSQL move, copy the complete, stopped cluster
+from the old `postgres-data` volume into the empty configured host folder,
+preserving ownership and permissions. Use a logical dump and restore when moving
+between PostgreSQL major versions. For a previous server installation, copy the
+`media/` and `upload-parts/` subfolders from `dada-data` and the contents of
+`dada-cache` to the corresponding empty host folders. Verify the migrated
+application before retiring the originals. Drain the previous Redis queues
+before shutdown because the previous Compose configuration ran Redis in memory.
 
 | Symptom | Cause or check |
 | --- | --- |
 | Build stops at `uv export --locked` | `uv.lock` is out of date with `pyproject.toml`; run `uv lock` |
 | Build stops at `uv pip check` | The message names the incompatible packages |
-| Build stops at the CUDA assertion | `BASE_IMAGE` and `TORCH_INDEX` point to different CUDA versions |
+| Build stops at the CUDA assertion | `DADA_BASE_IMAGE` and `DADA_TORCH_INDEX` point to different CUDA versions |
 | A GPU worker does not start and the error mentions `cuda>=` | The server driver is older than the CUDA of `BASE_IMAGE` |
 | `api`, relay, or workers do not start | `migrate` failed; read `logs migrate` |
 | `api` is unhealthy | `curl http://localhost:8000/ready` names the failing dependency |

@@ -106,7 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status="unknown", detail="PostgreSQL is unavailable."
             )
 
-        redis_client = Redis.from_url(resolved_settings.redis_url)
+        redis_client = Redis.from_url(resolved_settings.redis_connection_url())
         try:
             async with asyncio.timeout(resolved_settings.readiness_timeout_seconds):
                 await redis_client.ping()

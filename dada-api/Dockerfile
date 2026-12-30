@@ -1,10 +1,10 @@
-ARG BASE_IMAGE=nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
-ARG PYTHON_VERSION=3.11
-ARG TORCH_INDEX=https://download.pytorch.org/whl/cu124
-ARG TORCH_VERSION=2.6.0
-ARG TORCHVISION_VERSION=0.21.0
+ARG PYTHON_VERSION
+ARG TORCH_INDEX
+ARG TORCH_VERSION
+ARG TORCHVISION_VERSION
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 

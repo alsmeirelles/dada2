@@ -20,8 +20,8 @@ ASSISTANCE_QUEUE = "assistance"
 
 app = Celery(
     "dada",
-    broker=get_settings().redis_url,
-    backend=get_settings().redis_url,
+    broker=get_settings().redis_connection_url(),
+    backend=get_settings().redis_connection_url(),
     include=[
         "dada_api.workers.consensus",
         "dada_api.workers.learning",

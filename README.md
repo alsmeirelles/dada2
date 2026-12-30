@@ -141,7 +141,7 @@ cd dada-api
 make infra-down
 ```
 
-The Compose volume is deliberately retained. Removing it deletes the local
+The PostgreSQL host folder is deliberately retained. Removing it deletes the local
 database and is not part of the normal workflow.
 
 For package-specific details, see the [App README](dada-app/README.md),
