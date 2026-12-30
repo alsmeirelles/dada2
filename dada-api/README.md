@@ -87,11 +87,15 @@ containers.
 
 | Task | Command |
 | --- | --- |
-| Build and start | `docker compose -f compose.server.yaml up -d --build` |
-| Create the first administrator | `docker compose -f compose.server.yaml run --rm api dada-api bootstrap-admin` |
+| Build and start | `make server-up` |
+| Create the first administrator | `make server-bootstrap-admin` |
 | Service states | `docker compose -f compose.server.yaml ps` |
 | Logs of one service | `docker compose -f compose.server.yaml logs -f worker-learning` |
-| Stop, keeping the data | `docker compose -f compose.server.yaml down` |
+| Stop, keeping the data | `make server-down` |
+
+Run these targets from `dada-api`. Set `DADA_SEED_ADMIN_PASSWORD` in `.env` or
+remove that entry to enter the password at the hidden prompt. The bootstrap
+command is safe to rerun and keeps the password of an existing administrator.
 
 PostgreSQL and Redis use host bind mounts. The local project uses
 `DADA_LOCAL_POSTGRES_DATA_DIR` and `DADA_LOCAL_REDIS_DATA_DIR`. The server uses

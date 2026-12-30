@@ -1,9 +1,15 @@
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -e -o pipefail -c
 
+SERVER_COMPOSE := docker compose -f compose.server.yaml
+SERVER_TARGETS := server-up server-bootstrap-admin server-down
+
+# Let Compose parse .env for server commands, including quoted credentials.
+ifneq (,$(filter-out help $(SERVER_TARGETS),$(MAKECMDGOALS)))
 ifneq (,$(wildcard .env))
 include .env
 export
+endif
 endif
 
 DADA_API_HOST ?= 0.0.0.0
@@ -20,27 +26,49 @@ export UV_CACHE_DIR DADA_ENVIRONMENT
 .PHONY: help
 help:
 	@printf '%s\n' \
-	  'sync             Install locked runtime dependencies.' \
-	  'sync-dev         Install locked runtime, development, and consensus dependencies.' \
-	  'infra-up         Start PostgreSQL and Redis and wait for health.' \
-	  'infra-down       Stop local infrastructure and keep its data.' \
-	  'rebuild          Erase local PostgreSQL and Redis data and migrate a fresh database.' \
-	  'migrate          Upgrade the database explicitly to the migration head.' \
-	  'migration-check  Fail if ORM metadata differs from migration head.' \
-	  'bootstrap-admin  Create the initial administrator. Safe to rerun.' \
-	  'dev              Set up and run the complete local API stack.' \
-	  'run              Run the API; does not migrate or seed the database.' \
-	  'worker-ingestion Verify and register queued image uploads.' \
-	  'consensus        Run the consensus relay and both worker queues together.' \
-	  'relay            Run the consensus outbox relay.' \
-	  'worker-standard  Run the classification and detection consensus worker.' \
-	  'worker-mask      Run the segmentation consensus worker.' \
-	  'worker-learning  Run the active-learning worker.' \
-	  'worker-assistance Run the assisted-annotation worker.' \
-	  'openapi          Export the generated OpenAPI document.' \
-	  'lint             Run Ruff lint and formatting checks.' \
-	  'test             Run the pytest suite.' \
-	  'check            Run all local quality gates.'
+	  'Server deployment' \
+	  '  server-up               Build and start the full Docker Compose stack.' \
+	  '  server-bootstrap-admin  Create the initial server administrator.' \
+	  '  server-down             Stop the server stack and keep its data.' \
+	  '' \
+	  'Local development' \
+	  '  dev                     Set up and run the complete local API stack.' \
+	  '  run                     Run the API with live reload.' \
+	  '  sync                    Install locked runtime dependencies.' \
+	  '  sync-dev                Install locked runtime, development, and consensus dependencies.' \
+	  '' \
+	  'Local infrastructure and database' \
+	  '  infra-up                Start PostgreSQL and Redis and wait for health.' \
+	  '  infra-down              Stop local infrastructure and keep its data.' \
+	  '  rebuild                 Erase local PostgreSQL and Redis data and migrate a fresh database.' \
+	  '  migrate                 Upgrade the local database to the migration head.' \
+	  '  bootstrap-admin         Create the initial local administrator.' \
+	  '' \
+	  'Local workers' \
+	  '  consensus               Run the consensus relay and both consensus workers.' \
+	  '  relay                   Run the consensus outbox relay.' \
+	  '  worker-ingestion        Verify and register queued image uploads.' \
+	  '  worker-standard         Run the classification and detection consensus worker.' \
+	  '  worker-mask             Run the segmentation consensus worker.' \
+	  '  worker-learning         Run the active-learning worker.' \
+	  '  worker-assistance       Run the assisted-annotation worker.' \
+	  '' \
+	  'Checks and API schema' \
+	  '  check                   Run all local quality gates.' \
+	  '  lint                    Run Ruff lint and formatting checks.' \
+	  '  test                    Run the pytest suite.' \
+	  '  migration-check         Check Alembic migrations against ORM metadata.' \
+	  '  openapi                 Export the generated OpenAPI document.'
+
+.PHONY: $(SERVER_TARGETS)
+server-up:
+	$(SERVER_COMPOSE) up -d --build --wait
+
+server-bootstrap-admin:
+	$(SERVER_COMPOSE) run --rm api dada-api bootstrap-admin
+
+server-down:
+	$(SERVER_COMPOSE) down
 
 .PHONY: sync sync-dev
 sync:
