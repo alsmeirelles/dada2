@@ -24,7 +24,7 @@ help:
 	  'sync-dev         Install locked runtime, development, and consensus dependencies.' \
 	  'infra-up         Start PostgreSQL and Redis and wait for health.' \
 	  'infra-down       Stop local infrastructure and keep its data.' \
-	  'rebuild          Reset the local database and Redis, then migrate.' \
+	  'rebuild          Erase local PostgreSQL and Redis data and migrate a fresh database.' \
 	  'migrate          Upgrade the database explicitly to the migration head.' \
 	  'migration-check  Fail if ORM metadata differs from migration head.' \
 	  'bootstrap-admin  Create the initial administrator. Safe to rerun.' \
@@ -51,20 +51,22 @@ sync-dev:
 
 .PHONY: infra-up infra-down rebuild
 infra-up:
-	docker compose up -d --wait postgres redis
+	docker compose -f compose.yaml up -d --wait postgres redis
 
 infra-down:
-	docker compose down
+	docker compose -f compose.yaml down
 
 rebuild:
-	@if [[ '$(DADA_ENVIRONMENT)' != 'development' ]]; then \
+	@if [[ "$$DADA_ENVIRONMENT" != development ]]; then \
 		printf '%s\n' 'Refusing to rebuild: DADA_ENVIRONMENT must be development.' >&2; \
 		exit 1; \
 	fi
+	docker compose -f compose.yaml stop postgres redis
+	# Use container root to remove files owned by the database services.
+	docker compose -f compose.yaml run --rm -T --no-deps --user 0 --entrypoint sh postgres -ec 'cd /var/lib/postgresql/data; rm -rf -- * .[!.]* ..?*'
+	docker compose -f compose.yaml run --rm -T --no-deps --user 0 --entrypoint sh redis -ec 'cd /data; rm -rf -- * .[!.]* ..?*'
 	$(MAKE) infra-up
-	docker compose exec -T postgres sh -ec 'dropdb --force --if-exists -U "$$POSTGRES_USER" "$$POSTGRES_DB"; createdb -U "$$POSTGRES_USER" "$$POSTGRES_DB"'
-	docker compose exec -T redis redis-cli FLUSHALL SYNC
-	$(MAKE) migrate
+	$(MAKE) migrate DADA_DATABASE_URL= DADA_POSTGRES_HOST=127.0.0.1
 
 .PHONY: migrate migration-check
 migrate:

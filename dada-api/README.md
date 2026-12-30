@@ -38,10 +38,12 @@ Poll `GET /api/v1/uploads/{upload_id}/progress` for counts and the final status.
 
 The individual service targets are listed by `make help`.
 
-To discard an incompatible local development database and migrate a fresh one,
-run `make rebuild`, then rerun `make bootstrap-admin`. The rebuild command
-drops and recreates the local PostgreSQL database, clears local Redis, and
-refuses to run unless `DADA_ENVIRONMENT=development`.
+To reset local development, stop the API and workers and run `make rebuild`,
+then rerun `make bootstrap-admin`. With `DADA_ENVIRONMENT=development`, rebuild
+erases the contents of the local PostgreSQL and Redis bind mounts, starts both
+services using the current `.env`, and applies the latest Alembic migration to
+the local PostgreSQL instance. The previous database password is unnecessary.
+Use dedicated local data directories for these mounts.
 
 The default API URL is `http://localhost:8000`; liveness and readiness are
 available at `/health` and `/ready`.

@@ -37,9 +37,8 @@ PostgreSQL and Redis respond and PostgreSQL is at the Alembic migration head.
 API startup checks neither creates nor upgrades tables. Run `make migrate`
 explicitly during deployment.
 
-PostgreSQL uses a named Docker volume. `make infra-down` stops containers but
-keeps the data. Deleting the volume is intentionally not provided as a Make
-target because it is destructive.
+Local PostgreSQL and Redis use host bind mounts. `make infra-down` stops
+containers and keeps their data.
 
 ## Quality gates
 
@@ -431,10 +430,12 @@ and must never be run against production.
 
 1. Delete each existing project with `DELETE /api/v1/projects/{project_id}` as
    its owner or an administrator. This purges its rows and its media tree.
-2. Alternatively, for a throwaway local database, run `make rebuild`, then
-   `make bootstrap-admin`. `make rebuild` deletes the PostgreSQL Compose volume,
-   recreates the local services, and migrates the empty database. It refuses to
-   run unless `DADA_ENVIRONMENT=development`.
+2. Alternatively, stop the API and workers, run `make rebuild`, then run
+   `make bootstrap-admin`. Rebuild requires `DADA_ENVIRONMENT=development`.
+   It empties the PostgreSQL and Redis directories mounted by `compose.yaml`,
+   restarts both services with the current credentials, and migrates the fresh
+   local database to Alembic head. If you use custom bind mounts, dedicate both
+   directories to this local stack.
 3. Verify that the following returns zero in every column, and that no project
    directory remains under `DADA_MEDIA_ROOT`:
 

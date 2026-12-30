@@ -1,3 +1,6 @@
+# check=skip=InvalidDefaultArgInFrom
+
+# Compose requires DADA_BASE_IMAGE from .env and passes it as BASE_IMAGE.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
