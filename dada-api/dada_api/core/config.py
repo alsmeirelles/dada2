@@ -46,7 +46,10 @@ class Settings(BaseSettings):
     postgres_user: str = "dada"
     postgres_password: SecretStr = Field(default=SecretStr("dada"), repr=False)
     postgres_db: str = "dada"
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str | None = None
+    redis_host: str = "localhost"
+    redis_host_port: int = 6379
+    redis_db: int = Field(default=0, ge=0)
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     cursor_secret_key: SecretStr | None = Field(default=None, repr=False)
     supported_image_media_types: str = (
@@ -106,6 +109,13 @@ class Settings(BaseSettings):
             host=self.postgres_host,
             port=self.postgres_host_port,
             database=self.postgres_db,
+        )
+
+    def redis_connection_url(self) -> str:
+        """Return the configured Redis URL or build it from the endpoint settings."""
+        return (
+            self.redis_url
+            or f"redis://{self.redis_host}:{self.redis_host_port}/{self.redis_db}"
         )
 
     @property
