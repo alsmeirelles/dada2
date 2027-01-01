@@ -52,8 +52,15 @@ class UploadSession(Base):
         ForeignKey("projects.id", ondelete="CASCADE"),
         index=True,
     )
-    status: Mapped[str] = mapped_column(String(32), default=UploadStatus.pending)
+    status: Mapped[str] = mapped_column(
+        String(32), default=UploadStatus.pending, index=True
+    )
     error: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    processing_actor_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", name="fk_upload_processing_actor", ondelete="SET NULL")
+    )
+    total_files: Mapped[int | None] = mapped_column(Integer)
+    verified_files: Mapped[int | None] = mapped_column(Integer)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -96,6 +103,8 @@ class UploadItem(Base):
     disposition: Mapped[str] = mapped_column(String(32))
     rejection_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     received_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    verified_width: Mapped[int | None] = mapped_column(Integer)
+    verified_height: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

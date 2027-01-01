@@ -32,6 +32,8 @@ class UploadItemResponse(BaseModel):
     """Per-file disposition and progress within a session."""
 
     client_file_id: str
+    relative_path: str
+    sha256: str
     disposition: UploadDispositionName
     reason: str | None = None
     size_bytes: int
@@ -46,6 +48,16 @@ class UploadSessionResponse(BaseModel):
     items: list[UploadItemResponse]
     error: dict[str, Any] | None = None
     expires_at: datetime
+
+
+class UploadProgressResponse(BaseModel):
+    """Small, independently pollable snapshot of verification progress."""
+
+    id: UUID
+    status: UploadStatusName
+    verified_files: int | None
+    total_files: int | None
+    error: dict[str, Any] | None = None
 
 
 class UploadChunkResponse(BaseModel):

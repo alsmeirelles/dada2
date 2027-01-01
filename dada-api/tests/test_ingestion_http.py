@@ -1,14 +1,18 @@
 """Phase 3 resumable ingestion, media, and purge behaviour over real HTTP."""
 
+import asyncio
 import hashlib
 import io
 import os
 import shutil
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime, timedelta
+from multiprocessing import get_context
 
 import httpx
 import pytest
+from ingestion_support import finish_upload, work_one_upload
 from PIL import Image
 from sqlalchemy import delete, func, select
 
@@ -26,6 +30,7 @@ from dada_api.models.media import ContentObject, Media
 from dada_api.models.project import Project, ProjectClass, ProjectMember, ProjectRole
 from dada_api.models.upload import UploadChunk, UploadItem, UploadSession
 from dada_api.models.user import User
+from dada_api.workers import ingestion as worker
 
 pytestmark = pytest.mark.skipif(
     os.getenv("DADA_RUN_INTEGRATION") != "1",
@@ -42,6 +47,7 @@ DRAFT = {
     "test_set_size": 1,
     "validation_set_size": 1,
     "iteration_batch_size": 1,
+    "max_acquisition_iterations": 5,
 }
 
 
@@ -239,13 +245,29 @@ async def test_upload_completes_and_appears_in_media(database: None) -> None:
         assert chunk.json()["received_bytes"] == len(image)
         assert chunk.headers["Upload-Offset"] == str(len(image))
 
-        completed = await client.post(
-            f"/api/v1/uploads/{session_body['id']}/complete",
-            headers={**_auth(token), "Idempotency-Key": "phase3-complete"},
-            json={},
+        upload_id = session_body["id"]
+        queued = await client.post(
+            f"/api/v1/uploads/{upload_id}/complete", headers=_auth(token), json={}
+        )
+        assert queued.status_code == 202, queued.text
+        assert queued.json() == {
+            "id": upload_id,
+            "status": "processing",
+            "verified_files": 0,
+            "total_files": 1,
+            "error": None,
+        }
+        async with async_session_factory() as session:
+            assert await session.scalar(select(func.count()).select_from(Media)) == 0
+
+        with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
+            assert await worker.run_next_upload(pool)
+        completed = await client.get(
+            f"/api/v1/uploads/{upload_id}/progress", headers=_auth(token)
         )
         assert completed.status_code == 200, completed.text
         assert completed.json()["status"] == "completed"
+        assert completed.json()["verified_files"] == 1
 
         listing = await client.get(
             f"/api/v1/projects/{project['id']}/media", headers=_auth(token)
@@ -256,6 +278,63 @@ async def test_upload_completes_and_appears_in_media(database: None) -> None:
         assert items[0]["relative_path"] == "camera-a/one.png"
         assert (items[0]["width"], items[0]["height"]) == (8, 6)
         assert items[0]["sha256"] == hashlib.sha256(image).hexdigest()
+
+
+async def test_worker_resumes_checkpoints_without_publishing_partial_media(
+    database: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _create_user("owner")
+    token = await _token("owner")
+    image = _png()
+
+    async with _client() as client:
+        project = await _project(client, token)
+        created = await _manifest(
+            client, token, project["id"], [_entry("f1", "one.png", image)]
+        )
+        upload_id = created.json()["id"]
+        await _put_chunk(client, token, upload_id, "f1", image)
+        path = f"/api/v1/uploads/{upload_id}"
+        queued = await client.post(path + "/complete", headers=_auth(token))
+        assert queued.status_code == 202
+
+        at_registration = asyncio.Event()
+        interrupt = asyncio.Event()
+
+        async def stop_before_publication(*args):
+            at_registration.set()
+            await interrupt.wait()
+            raise RuntimeError("simulated worker interruption")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "register_media", stop_before_publication)
+            running = asyncio.create_task(work_one_upload())
+            try:
+                await asyncio.wait_for(at_registration.wait(), timeout=5)
+                progress = await client.get(path + "/progress", headers=_auth(token))
+                assert progress.json()["status"] == "processing"
+                assert progress.json()["verified_files"] == 1
+                async with async_session_factory() as session:
+                    assert (
+                        await session.scalar(select(func.count()).select_from(Media))
+                        == 0
+                    )
+                cancel = await client.delete(path, headers=_auth(token))
+                assert cancel.status_code == 409
+                assert cancel.json()["error"]["code"] == "upload_processing"
+            finally:
+                interrupt.set()
+                with pytest.raises(RuntimeError, match="simulated worker interruption"):
+                    await running
+
+        def already_verified(*args):
+            pytest.fail("A checkpointed image was verified again")
+
+        monkeypatch.setattr(worker, "verify_file", already_verified)
+        await work_one_upload()
+        progress = await client.get(path + "/progress", headers=_auth(token))
+        assert progress.json()["status"] == "completed"
+        assert progress.json()["verified_files"] == 1
 
 
 async def test_upload_survives_an_api_restart(database: None) -> None:
@@ -291,13 +370,60 @@ async def test_upload_survives_an_api_restart(database: None) -> None:
         assert resumed.status_code == 200
         assert resumed.json()["received_bytes"] == len(image)
 
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "restart-complete"},
-            json={},
         )
         assert completed.status_code == 200
         assert completed.json()["status"] == "completed"
+
+
+async def test_worker_registers_paths_across_multiple_insert_batches(
+    database: None,
+) -> None:
+    await _create_user("owner")
+    token = await _token("owner")
+    image = _png()
+    count = worker.REGISTER_BATCH_SIZE + 1
+
+    async with _client() as client:
+        project = await _project(client, token)
+        original = await _manifest(
+            client, token, project["id"], [_entry("original", "original.png", image)]
+        )
+        original_id = original.json()["id"]
+        chunk = await _put_chunk(client, token, original_id, "original", image)
+        assert chunk.status_code == 200
+        await finish_upload(
+            client, f"/api/v1/uploads/{original_id}/complete", headers=_auth(token)
+        )
+
+        copies = await _manifest(
+            client,
+            token,
+            project["id"],
+            [
+                _entry(f"f{index}", f"copies/{index}.png", image)
+                for index in range(count)
+            ],
+            key="many-copies",
+        )
+        assert copies.status_code == 201, copies.text
+        copies_id = copies.json()["id"]
+        completed = await finish_upload(
+            client, f"/api/v1/uploads/{copies_id}/complete", headers=_auth(token)
+        )
+        assert completed.json()["status"] == "completed"
+        assert completed.json()["verified_files"] == count
+
+    async with async_session_factory() as session:
+        assert (
+            await session.scalar(select(func.count()).select_from(Media)) == count + 1
+        )
+        assert (
+            await session.scalar(select(func.count()).select_from(ContentObject)) == 1
+        )
 
 
 async def test_corrupt_chunk_is_rejected_and_not_persisted(database: None) -> None:
@@ -340,12 +466,13 @@ async def test_declared_digest_must_match_the_assembled_file(database: None) -> 
         accepted = await _put_chunk(client, token, upload_id, "f1", tampered)
         assert accepted.status_code == 200, accepted.text
 
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "bad-digest"},
-            json={},
         )
-        assert completed.status_code == 422
+        assert completed.status_code == 200
+        assert completed.json()["status"] == "failed"
         assert completed.json()["error"]["code"] == "checksum_mismatch"
 
     async with async_session_factory() as session:
@@ -370,12 +497,13 @@ async def test_a_non_image_payload_is_refused(database: None) -> None:
             await _put_chunk(client, token, upload_id, "f1", payload)
         ).status_code == 200
 
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "not-an-image"},
-            json={},
         )
-        assert completed.status_code == 422
+        assert completed.status_code == 200
+        assert completed.json()["status"] == "failed"
         assert completed.json()["error"]["code"] == "invalid_image"
 
 
@@ -400,10 +528,10 @@ async def test_duplicate_content_is_stored_once_under_two_paths(
                 await _put_chunk(client, token, upload_id, client_file_id, image)
             ).status_code == 200
 
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "dup-complete"},
-            json={},
         )
         assert completed.status_code == 200
 
@@ -431,10 +559,10 @@ async def test_known_content_is_reported_as_already_present(database: None) -> N
         )
         upload_id = first.json()["id"]
         await _put_chunk(client, token, upload_id, "f1", image)
-        await client.post(
+        await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "present-complete"},
-            json={},
         )
 
         second = await _manifest(
@@ -446,10 +574,10 @@ async def test_known_content_is_reported_as_already_present(database: None) -> N
         )
         assert _dispositions(second.json()) == {"f2": "already_present"}
 
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{second.json()['id']}/complete",
             headers={**_auth(token), "Idempotency-Key": "present-complete-2"},
-            json={},
         )
         assert completed.status_code == 200
 
@@ -578,11 +706,17 @@ async def test_manifest_and_completion_replay_the_original_response(
         done = await client.post(
             f"/api/v1/uploads/{upload_id}/complete", headers=headers, json={}
         )
+        await work_one_upload()
         again = await client.post(
             f"/api/v1/uploads/{upload_id}/complete", headers=headers, json={}
         )
-        assert done.status_code == again.status_code == 200
-        assert again.json()["status"] == "completed"
+        assert done.status_code == again.status_code == 202
+        assert done.json() == again.json()
+        assert again.json()["status"] == "processing"
+        progress = await client.get(
+            f"/api/v1/uploads/{upload_id}/progress", headers=_auth(token)
+        )
+        assert progress.json()["status"] == "completed"
 
     async with async_session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(Media)) == 1
@@ -673,10 +807,10 @@ async def test_project_deletion_purges_media_and_records(database: None) -> None
         )
         upload_id = created.json()["id"]
         await _put_chunk(client, token, upload_id, "f1", image)
-        await client.post(
+        await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "delete-complete"},
-            json={},
         )
 
         tree = get_settings().media_root / project["id"]
@@ -775,10 +909,10 @@ async def test_activation_requires_classes_and_ingested_media(database: None) ->
         await _put_chunk(client, token, upload_id, "f1", image)
         await _put_chunk(client, token, upload_id, "f2", _png(color=(0, 255, 0)))
         await _put_chunk(client, token, upload_id, "f3", _png(color=(0, 0, 255)))
-        await client.post(
+        await finish_upload(
+            client,
             f"/api/v1/uploads/{upload_id}/complete",
             headers={**_auth(token), "Idempotency-Key": "activate-complete"},
-            json={},
         )
 
         unprepared = await client.post(
@@ -825,10 +959,10 @@ async def test_new_media_resets_a_prepared_draft(database: None) -> None:
             await _put_chunk(
                 client, token, first.json()["id"], f"f{index}", images[index]
             )
-        await client.post(
+        await finish_upload(
+            client,
             f"/api/v1/uploads/{first.json()['id']}/complete",
             headers=_auth(token),
-            json={},
         )
         prepared = await client.post(
             f"/api/v1/projects/{project['id']}/dataset-layout/prepare",
@@ -844,10 +978,10 @@ async def test_new_media_resets_a_prepared_draft(database: None) -> None:
             key="second-upload",
         )
         await _put_chunk(client, token, second.json()["id"], "f3", images[3])
-        completed = await client.post(
+        completed = await finish_upload(
+            client,
             f"/api/v1/uploads/{second.json()['id']}/complete",
             headers=_auth(token),
-            json={},
         )
         assert completed.status_code == 200, completed.text
 

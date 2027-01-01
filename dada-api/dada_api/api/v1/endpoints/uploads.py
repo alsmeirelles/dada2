@@ -15,6 +15,7 @@ from dada_api.models.user import User
 from dada_api.schemas.upload import (
     UploadChunkResponse,
     UploadItemResponse,
+    UploadProgressResponse,
     UploadSessionCreate,
     UploadSessionResponse,
 )
@@ -38,6 +39,8 @@ async def _session_response(
         items=[
             UploadItemResponse(
                 client_file_id=item.client_file_id,
+                relative_path=item.relative_path,
+                sha256=item.sha256,
                 disposition=item.disposition,
                 reason=item.rejection_reason,
                 size_bytes=item.size_bytes,
@@ -120,6 +123,8 @@ async def upload_chunk(
     Returns:
         The file's accepted offset and declared size.
     """
+    body = await request.body()
+    upload = await ingestion.lock_upload(session, upload.id)
     item = await ingestion.get_item(session, upload, client_file_id)
     item = await ingestion.store_chunk(
         session,
@@ -127,7 +132,7 @@ async def upload_chunk(
         item,
         upload_offset,
         chunk_sha256,
-        await request.body(),
+        body,
     )
     response.headers["Upload-Offset"] = str(item.received_bytes)
     return UploadChunkResponse(
@@ -137,26 +142,39 @@ async def upload_chunk(
     )
 
 
-@router.post("/uploads/{upload_id}/complete", response_model=UploadSessionResponse)
+def _progress(upload: UploadSession) -> UploadProgressResponse:
+    return UploadProgressResponse(
+        id=upload.id,
+        status=upload.status,
+        verified_files=upload.verified_files,
+        total_files=upload.total_files,
+        error=upload.error,
+    )
+
+
+@router.get("/uploads/{upload_id}/progress", response_model=UploadProgressResponse)
+async def read_upload_progress(
+    upload: UploadSession = Depends(require_upload_action(ProjectAction.read_project)),
+) -> UploadProgressResponse:
+    """Return status and verification counts without loading the manifest."""
+    return _progress(upload)
+
+
+@router.post(
+    "/uploads/{upload_id}/complete",
+    response_model=UploadProgressResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def complete_upload_session(
     upload: UploadSession = Depends(
         require_upload_action(ProjectAction.update_project)
     ),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-) -> UploadSessionResponse:
-    """Verify every uploaded file and promote it into the project's media.
-
-    Args:
-        upload: Session resolved and authorized by the dependency.
-        user: Authenticated user recorded as the actor of any dataset reset.
-        session: Active database session.
-
-    Returns:
-        The session in its final state.
-    """
-    completed = await ingestion.complete_session(session, user, upload)
-    return await _session_response(session, completed)
+) -> UploadProgressResponse:
+    """Queue verification and return the current upload status."""
+    queued = await ingestion.complete_session(session, user, upload)
+    return _progress(queued)
 
 
 @router.delete("/uploads/{upload_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -29,9 +29,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    """Create and configure the HTTP application without startup side effects."""
+    """Create the HTTP application and configure process logging."""
     resolved_settings = settings or get_settings()
-    configure_logging(resolved_settings.log_level)
+    configure_logging(resolved_settings)
     application = FastAPI(
         title=resolved_settings.app_name,
         version="1.0.0",
@@ -106,7 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status="unknown", detail="PostgreSQL is unavailable."
             )
 
-        redis_client = Redis.from_url(resolved_settings.redis_url)
+        redis_client = Redis.from_url(resolved_settings.redis_connection_url())
         try:
             async with asyncio.timeout(resolved_settings.readiness_timeout_seconds):
                 await redis_client.ping()
